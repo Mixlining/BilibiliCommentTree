@@ -19,7 +19,6 @@ import {
   getCommentReplyTreeState,
   scheduleCommentReplyDeepLinkSettlement,
   scheduleCommentReplyTreeLayoutUpdate,
-  updateCommentReplyTree,
 } from './core/tree'
 import { getCommentReplyTreeMode } from './settings'
 
@@ -64,13 +63,13 @@ function patchCommentCustomElement(name: string, classConstructor: unknown) {
           // 内的 SVG 线条会随渲染结果一并被移除；重绘完成后从当前回复容器恢复。
           const repliesRenderer = root.querySelector('bili-comment-replies-renderer') as HTMLElement | null
           if (repliesRenderer) {
-            updateCommentReplyTree(repliesRenderer)
+            scheduleCommentReplyTreeLayoutUpdate(repliesRenderer)
             if (getCommentReplyDeepLinkId())
               scheduleCommentReplyDeepLinkSettlement('hash')
           }
         }
         else if (name === 'bili-comment-replies-renderer') {
-          updateCommentReplyTree(component)
+          scheduleCommentReplyTreeLayoutUpdate(component)
           // 深链目标楼中楼刚挂载/更新时再结算一次
           if (getCommentReplyDeepLinkId())
             scheduleCommentReplyDeepLinkSettlement('hash')
@@ -89,7 +88,7 @@ function patchCommentCustomElement(name: string, classConstructor: unknown) {
         const rootNode = component.getRootNode?.()
         const repliesRenderer = rootNode instanceof ShadowRoot ? rootNode.host : null
         if (repliesRenderer?.localName === 'bili-comment-replies-renderer') {
-          updateCommentReplyTree(repliesRenderer)
+          scheduleCommentReplyTreeLayoutUpdate(repliesRenderer)
           if (getCommentReplyDeepLinkId())
             scheduleCommentReplyDeepLinkSettlement('hash')
         }
@@ -134,7 +133,7 @@ function patchCommentCustomElement(name: string, classConstructor: unknown) {
         // 楼中楼 user-info 先于/并行于 replies 树更新时也写入关系缓存，避免跨页丢 parent
         const repliesRenderer = findCommentRepliesRendererHost(component)
         if (repliesRenderer && component.data && getCommentReplyTreeMode() !== null)
-          cacheCommentReplyTreeMeta(getCommentReplyTreeState(repliesRenderer), component.data)
+          cacheCommentReplyTreeMeta(getCommentReplyTreeState(repliesRenderer).replyMetaByRpid, component.data)
       })
     }
     catch (error) {

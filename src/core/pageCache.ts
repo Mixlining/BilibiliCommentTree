@@ -1,29 +1,66 @@
-import {
-  commentReplyPaginationStates,
-} from './constants'
-import {
-  getCommentReplyInvisibleIds,
-  getCommentReplyPaginationIdentity,
-  getReplyRpid,
-} from './dom'
+import { getCommentReplyPaginationIdentity } from './dom'
+
+const MAX_CACHED_REPLY_PAGES = 5
 
 export interface CommentReplyPageSource {
   oid: string
   type: string
   root: string
+  currentPage: number
   totalPage: number
+}
+
+// 取消时也要结束等待，让已排队的预取正常退出。
+function waitForIdle(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const useIdleCallback = typeof window.requestIdleCallback === 'function'
+      && typeof window.cancelIdleCallback === 'function'
+    const handle = useIdleCallback ? window.requestIdleCallback(run) : window.setTimeout(run, 0)
+    function run() {
+      signal.removeEventListener('abort', cancel)
+      resolve()
+    }
+    function cancel() {
+      if (useIdleCallback)
+        window.cancelIdleCallback(handle)
+      else
+        window.clearTimeout(handle)
+      resolve()
+    }
+    signal.addEventListener('abort', cancel, { once: true })
+  })
 }
 
 /** 完整单页缓存与可中断的顺序预取；不操作原生 renderer 的页码或列表。 */
 export class CommentReplyPageCache {
-  readonly pages = new Map<number, any[]>()
+  private readonly pages = new Map<number, any[]>()
   private controller?: AbortController
   private operation?: Promise<void>
 
   constructor(readonly pageSize: number) {}
 
-  get loading(): boolean {
-    return Boolean(this.operation)
+  get(page: number) {
+    const replies = this.pages.get(page)
+    if (replies !== undefined) {
+      this.pages.delete(page)
+      this.pages.set(page, replies)
+    }
+    return replies
+  }
+
+  remember(page: number, replies: any[]) {
+    this.pages.delete(page)
+    this.pages.set(page, replies)
+    while (this.pages.size > MAX_CACHED_REPLY_PAGES)
+      this.pages.delete(this.pages.keys().next().value!)
+  }
+
+  updateReplies(update: (replies: any[]) => any[]) {
+    for (const [page, replies] of this.pages) {
+      const updated = update(replies)
+      if (updated !== replies)
+        this.pages.set(page, updated)
+    }
   }
 
   stop() {
@@ -43,10 +80,11 @@ export class CommentReplyPageCache {
     const controller = new AbortController()
     this.controller = controller
     const active = () => !controller.signal.aborted && isActive()
-    // 延后一个 microtask，保证回调执行时 loading 状态已经建立。
-    const operation = Promise.resolve().then(async () => {
-      for (let page = 1; page <= source.totalPage && active(); page += 1) {
-        if (this.pages.has(page))
+    const operation = waitForIdle(controller.signal).then(async () => {
+      for (const page of [source.currentPage + 1, source.currentPage - 1]) {
+        if (!active())
+          return
+        if (page < 1 || page > source.totalPage || this.pages.has(page))
           continue
         const url = new URL('https://api.bilibili.com/x/v2/reply/reply')
         url.search = new URLSearchParams({
@@ -73,7 +111,7 @@ export class CommentReplyPageCache {
           // 用户切页或原生请求可能先返回；不让预取结果覆盖更新的单页。
           if (!this.pages.has(page)) {
             const replies = result.data.replies ?? []
-            this.pages.set(page, replies)
+            this.remember(page, replies)
             onPage(replies)
           }
         }
@@ -119,22 +157,4 @@ export function getCommentReplyPageCache(renderer: any): CommentReplyPageCache |
     commentReplyPageCaches.delete(oldest)
   }
   return cache
-}
-
-export function rememberCommentReplyPages(renderer: any, cache: CommentReplyPageCache) {
-  const state = commentReplyPaginationStates.get(renderer)
-  state?.pages.forEach((replies, page) => cache.pages.set(page, replies))
-  const invisibleIds = getCommentReplyInvisibleIds(renderer)
-  if (invisibleIds.size) {
-    cache.pages.forEach((replies, page) => {
-      cache.pages.set(page, replies.filter(reply => !invisibleIds.has(getReplyRpid(reply) ?? '')))
-    })
-  }
-  if (renderer.showPagination !== true || renderer.showSpinner || state?.loading)
-    return
-  const page = Number(renderer.currentPage) || 1
-  // 累计列表并非完整单页，不能当作当前页写进缓存。
-  const replies = state?.mergedList === renderer.list ? state?.pages.get(page) : renderer.list
-  if (Array.isArray(replies))
-    cache.pages.set(page, replies.filter(reply => !invisibleIds.has(getReplyRpid(reply) ?? '')))
 }

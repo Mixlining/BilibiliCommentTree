@@ -38,6 +38,7 @@ export const COMMENT_REPLY_TREE_ROOT_KEY = 'thread-root'
 export const COMMENT_REPLY_CONTAINER_ATTRIBUTE = 'data-bewly-comment-reply-container'
 export const COMMENT_REPLY_FOOTER_STUCK_ATTRIBUTE = 'data-bewly-comment-reply-footer-stuck'
 export const COMMENT_REPLY_CONTAINER_HEIGHT_VAR = '--bew-comment-reply-container-height'
+export const COMMENT_REPLY_SCROLL_TOP_VAR = '--bew-comment-reply-scroll-top'
 // 设置面板拖动高度时使用的文档级预览变量；未设置时完全沿用上游高度。
 export const COMMENT_REPLY_CONTAINER_PREVIEW_HEIGHT_VAR = '--bew-comment-reply-container-preview-height'
 export const COMMENT_REPLY_TREE_CONTAINER_MIN_HEIGHT = 240
@@ -94,6 +95,7 @@ export interface CommentReplyTreeCachedMeta {
 }
 
 export interface CommentReplyTreeState {
+  metaIdentity?: string
   collapsedNodeKeys: Set<string>
   /** 收起某条评论之后的全部同级评论（及子树） */
   collapsedTailKeys: Set<string>
@@ -209,7 +211,14 @@ export const COMMENT_SHADOW_STYLE_PATCHES: Record<string, { id: string, css: str
     id: 'bewly-comment-replies-style',
     css: `
       #spinner {
+        z-index: 10;
         background: var(--bew-comment-replies-mask-bg, rgba(var(--bg1_rgb), 0.85)) !important;
+      }
+
+      :host([${COMMENT_REPLY_CONTAINER_ATTRIBUTE}]) #spinner {
+        top: var(${COMMENT_REPLY_SCROLL_TOP_VAR}, 0px);
+        bottom: auto;
+        height: 100%;
       }
 
       /*
@@ -217,6 +226,8 @@ export const COMMENT_SHADOW_STYLE_PATCHES: Record<string, { id: string, css: str
        * 否则声明在计算值阶段失效，文本会继承宿主的黑色。
        */
       #pagination {
+        flex-wrap: wrap;
+        row-gap: var(--bew-space-1, 4px);
         color: var(--bew-text-2, var(--text2, #61666d)) !important;
       }
 
@@ -265,8 +276,9 @@ export const COMMENT_SHADOW_STYLE_PATCHES: Record<string, { id: string, css: str
 
       #view-more:has(> #${COMMENT_REPLY_EXPAND_ALL_ID}) {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
-        column-gap: var(--bew-space-2, 8px);
+        row-gap: var(--bew-space-1, 4px);
         width: 100%;
         box-sizing: border-box;
       }
@@ -295,7 +307,7 @@ export const COMMENT_SHADOW_STYLE_PATCHES: Record<string, { id: string, css: str
       #${COMMENT_REPLY_EXPAND_ALL_ID} {
         flex-shrink: 0;
         min-height: var(--bew-space-6, 24px);
-        margin-inline-start: var(--bew-space-4, 16px);
+        margin-inline-start: var(--bew-space-6, 24px);
         padding: 0;
         border: 0;
         background: transparent;
@@ -325,10 +337,14 @@ export const COMMENT_SHADOW_STYLE_PATCHES: Record<string, { id: string, css: str
         cursor: wait;
       }
 
+      /* 批量加载期间只显示一层遮罩，避免与原生 #spinner 叠加。 */
       :host([${COMMENT_REPLY_EXPAND_ALL_LOADING_ATTRIBUTE}]) #spinner {
-        display: flex !important;
-        opacity: 1 !important;
-        visibility: visible !important;
+        display: none !important;
+      }
+
+      :host([${COMMENT_REPLY_EXPAND_ALL_LOADING_ATTRIBUTE}]) #expander-contents {
+        position: relative;
+        min-height: var(--bew-space-10, 40px);
       }
 
       :host([${COMMENT_REPLY_EXPAND_ALL_LOADING_ATTRIBUTE}]) #expander-contents::before {
@@ -340,20 +356,37 @@ export const COMMENT_SHADOW_STYLE_PATCHES: Record<string, { id: string, css: str
         pointer-events: auto;
       }
 
+      :host([${COMMENT_REPLY_CONTAINER_ATTRIBUTE}][${COMMENT_REPLY_EXPAND_ALL_LOADING_ATTRIBUTE}]) #expander-contents::before {
+        top: var(${COMMENT_REPLY_SCROLL_TOP_VAR}, 0px);
+        bottom: auto;
+        height: 100%;
+      }
+
       :host([${COMMENT_REPLY_EXPAND_ALL_LOADING_ATTRIBUTE}]) #expander-contents::after {
         content: '';
         position: sticky;
-        bottom: var(--bew-space-4, 16px);
+        bottom: var(--bew-space-6, 24px);
         z-index: 2147483647;
+        order: 2147483647;
+        flex-shrink: 0;
         align-self: center;
         width: var(--bew-space-6, 24px);
         height: var(--bew-space-6, 24px);
+        margin-top: calc(var(--bew-space-6, 24px) * -1);
         box-sizing: border-box;
-        border: 2px solid color-mix(in srgb, var(--bew-theme-color, #00aeec) 25%, transparent);
-        border-top-color: var(--bew-theme-color, #00aeec);
+        border: 2px solid color-mix(in srgb, var(--bew-comment-spinner-color, var(--brand_blue, currentColor)) 25%, transparent);
+        border-top-color: var(--bew-comment-spinner-color, var(--brand_blue, currentColor));
         border-radius: 50%;
         animation: bewly-comment-expand-all-spin 0.8s linear infinite;
         pointer-events: none;
+      }
+
+      :host([${COMMENT_REPLY_CONTAINER_ATTRIBUTE}][${COMMENT_REPLY_EXPAND_ALL_LOADING_ATTRIBUTE}]) #expander-contents::after {
+        position: absolute;
+        top: calc(var(${COMMENT_REPLY_SCROLL_TOP_VAR}, 0px) + 50%);
+        left: 50%;
+        bottom: auto;
+        margin: calc(var(--bew-space-6, 24px) / -2) 0 0 calc(var(--bew-space-6, 24px) / -2);
       }
 
       @keyframes bewly-comment-expand-all-spin {
@@ -429,7 +462,15 @@ export const COMMENT_SHADOW_STYLE_PATCHES: Record<string, { id: string, css: str
         position: sticky;
         bottom: 0;
         z-index: 1;
+        box-sizing: border-box;
+        /* 给原生页码选择器的焦点环留出空间，避免被滚动容器裁切。 */
+        padding-block: calc(var(--bew-space-1, 4px) + var(--bew-space-0-5, 2px));
         transition: background-color var(--bew-duration-fast, 150ms) var(--bew-ease-standard, ease);
+      }
+
+      :host([${COMMENT_REPLY_CONTAINER_ATTRIBUTE}]) #expander-contents > #expander-footer:has(#pagination),
+      :host([${COMMENT_REPLY_CONTAINER_ATTRIBUTE}][${COMMENT_REPLY_FOOTER_STUCK_ATTRIBUTE}]) #expander-contents > #expander-footer {
+        padding-inline: var(--bew-space-2, 8px);
       }
 
       /*

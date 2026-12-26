@@ -11,6 +11,7 @@ import {
   COMMENT_REPLY_CONTAINER_ATTRIBUTE,
   COMMENT_REPLY_EXPAND_ALL_ID,
   COMMENT_REPLY_FOOTER_STUCK_ATTRIBUTE,
+  COMMENT_REPLY_SCROLL_TOP_VAR,
   COMMENT_REPLY_TREE_FALLBACK_AVATAR_RADIUS,
   COMMENT_REPLY_TREE_GUIDES_ID,
   COMMENT_REPLY_TREE_INDENT_STEP,
@@ -31,6 +32,7 @@ import {
   MIN_COMMENT_REPLY_TREE_CONTENT_WIDTH,
   MISSING_PARENT_LABEL,
   pendingCommentReplyTreeLayoutUpdates,
+  SCRIPT_NAME,
   SVG_NAMESPACE,
 } from './constants'
 import { applyCommentReplyContainer } from './container'
@@ -50,11 +52,11 @@ import { clearCommentReplyOffpageParentLabel, updateCommentReplyOffpageParentLab
 import {
   getCommentReplyPageCache,
   MAX_COMMENT_REPLY_CROSS_PAGE_CACHE_THREADS,
-  rememberCommentReplyPages,
 } from './pageCache'
 import {
   clearCommentReplyPaginationState,
   invalidateCommentReplyPaginationLoading,
+  rememberCommentReplyPages,
   suspendCommentReplyPaginationForNativeCollapse,
   updateCommentReplyExpandAllControl,
   updateCommentReplyPaginationHead,
@@ -80,6 +82,19 @@ export function getCommentReplyTreeState(component: object): CommentReplyTreeSta
     }
     commentReplyTreeStates.set(component, state)
   }
+  const identity = getCommentReplyPaginationIdentity(component)
+  const shared = getCommentReplyCrossPageMeta(identity)
+  if (shared && state.replyMetaByRpid !== shared) {
+    // 身份补齐或楼层缓存被淘汰后重建时，保留此实例已见的关系。
+    if (!state.metaIdentity || state.metaIdentity === identity) {
+      for (const [rpid, meta] of state.replyMetaByRpid) {
+        if (!shared.has(rpid))
+          shared.set(rpid, meta)
+      }
+    }
+    state.replyMetaByRpid = shared
+    state.metaIdentity = identity
+  }
   return state
 }
 
@@ -95,7 +110,7 @@ function isCommentReplyTreeRootParent(parentRpid: string | null, rootRpid: strin
 
 /** 写入/合并当前页见到的回复关系，供跨页挂载回溯 */
 export function cacheCommentReplyTreeMeta(
-  state: CommentReplyTreeState,
+  metaByRpid: Map<string, CommentReplyTreeCachedMeta>,
   replyItem: any,
   extras?: { messageText?: string | null },
 ): CommentReplyTreeCachedMeta | null {
@@ -103,7 +118,7 @@ export function cacheCommentReplyTreeMeta(
   if (!rpid)
     return null
 
-  const previous = state.replyMetaByRpid.get(rpid)
+  const previous = metaByRpid.get(rpid)
   const fromData = getReplyMessageText(replyItem)
   const messageText = pickRicherReplyMessageText(
     pickRicherReplyMessageText(previous?.messageText, fromData),
@@ -117,7 +132,7 @@ export function cacheCommentReplyTreeMeta(
     parentRpid: getReplyParentRpid(replyItem) ?? previous?.parentRpid ?? null,
     rootRpid: getReplyRootRpid(replyItem) ?? previous?.rootRpid ?? null,
   }
-  state.replyMetaByRpid.set(rpid, next)
+  metaByRpid.set(rpid, next)
   return next
 }
 
@@ -128,35 +143,37 @@ function cacheCommentReplyTreeMetaList(
 ) {
   if (!Array.isArray(replies))
     return
-  replies.forEach(reply => cacheCommentReplyTreeMeta(state, reply))
+  replies.forEach(reply => cacheCommentReplyTreeMeta(state.replyMetaByRpid, reply))
 }
 
 // B 站切页时可能销毁并重建 replies renderer；按楼层身份保留已见回复的
 // parent/root 与正文摘要，重建后仍能解析跨页父子关系。
 const commentReplyCrossPageMetaCaches = new Map<string, Map<string, CommentReplyTreeCachedMeta>>()
 
-function syncCommentReplyCrossPageMeta(
-  identity: string,
-  state: CommentReplyTreeState,
-) {
+function getCommentReplyCrossPageMeta(identity: string) {
   if (!identity.split('|').every(Boolean))
     return
   let cached = commentReplyCrossPageMetaCaches.get(identity)
-  if (!cached) {
+  if (!cached)
     cached = new Map()
-    commentReplyCrossPageMetaCaches.set(identity, cached)
-    while (commentReplyCrossPageMetaCaches.size > MAX_COMMENT_REPLY_CROSS_PAGE_CACHE_THREADS) {
-      const oldest = commentReplyCrossPageMetaCaches.keys().next().value
-      if (oldest === undefined)
-        break
-      commentReplyCrossPageMetaCaches.delete(oldest)
-    }
+  else
+    commentReplyCrossPageMetaCaches.delete(identity)
+  commentReplyCrossPageMetaCaches.set(identity, cached)
+  while (commentReplyCrossPageMetaCaches.size > MAX_COMMENT_REPLY_CROSS_PAGE_CACHE_THREADS) {
+    const oldest = commentReplyCrossPageMetaCaches.keys().next().value
+    if (oldest === undefined)
+      break
+    commentReplyCrossPageMetaCaches.delete(oldest)
   }
-  cached.forEach((meta, rpid) => {
-    if (!state.replyMetaByRpid.has(rpid))
-      state.replyMetaByRpid.set(rpid, meta)
-  })
-  state.replyMetaByRpid.forEach((meta, rpid) => cached!.set(rpid, meta))
+  return cached
+}
+
+export function rememberCommentReplyRelations(renderer: any, replies: any[]) {
+  if (getCommentReplyTreeMode() === null)
+    return
+  const meta = getCommentReplyCrossPageMeta(getCommentReplyPaginationIdentity(renderer))
+  if (meta)
+    replies.forEach(reply => cacheCommentReplyTreeMeta(meta, reply))
 }
 
 interface CommentReplyTreeParentResolve {
@@ -286,19 +303,24 @@ function disconnectCommentReplyTreeResizeObserver(state: CommentReplyTreeState) 
   }
 }
 
-/** 仅在回复容器产生纵向溢出且尚未滚到底部时，才将吸底栏标为遮挡态以显示底衬 */
+/** 吸底栏只在遮住回复时铺底，加载遮罩随滚动保持在容器可视区域。 */
 function syncCommentReplyFooterStuckState(component: any, replyContainer: HTMLElement | null) {
   if (!(component instanceof HTMLElement))
     return
 
   if (!component.hasAttribute(COMMENT_REPLY_CONTAINER_ATTRIBUTE) || !replyContainer) {
     component.removeAttribute(COMMENT_REPLY_FOOTER_STUCK_ATTRIBUTE)
+    replyContainer?.style.removeProperty(COMMENT_REPLY_SCROLL_TOP_VAR)
     return
   }
 
-  const isOverflowing = replyContainer.scrollHeight > replyContainer.clientHeight + 1
-  const isAtBottom = replyContainer.scrollTop + replyContainer.clientHeight >= replyContainer.scrollHeight - 1
+  const { scrollHeight, clientHeight, scrollTop } = replyContainer
+  const isOverflowing = scrollHeight > clientHeight + 1
+  const isAtBottom = scrollTop + clientHeight >= scrollHeight - 1
   component.toggleAttribute(COMMENT_REPLY_FOOTER_STUCK_ATTRIBUTE, isOverflowing && !isAtBottom)
+  const nextScrollTop = `${isOverflowing ? Math.max(0, Math.round(scrollTop)) : 0}px`
+  if (replyContainer.style.getPropertyValue(COMMENT_REPLY_SCROLL_TOP_VAR) !== nextScrollTop)
+    replyContainer.style.setProperty(COMMENT_REPLY_SCROLL_TOP_VAR, nextScrollTop)
 }
 
 /**
@@ -364,14 +386,17 @@ export function scheduleCommentReplyTreeLayoutUpdate(component: any) {
   const treeEpoch = commentReplyTreeEpochs.get(component) ?? 0
   pendingCommentReplyTreeLayoutUpdates.add(component)
   requestAnimationFrame(() => {
-    pendingCommentReplyTreeLayoutUpdates.delete(component)
-    if (
-      !component?.isConnected
-      || (commentReplyTreeEpochs.get(component) ?? 0) !== treeEpoch
-    ) {
+    if ((commentReplyTreeEpochs.get(component) ?? 0) !== treeEpoch)
       return
+    // 分页、折叠等同步操作可能已经完成本轮更新。
+    if (!pendingCommentReplyTreeLayoutUpdates.delete(component) || !component.isConnected)
+      return
+    try {
+      updateCommentReplyTree(component)
     }
-    updateCommentReplyTree(component)
+    catch (error) {
+      console.warn(`[${SCRIPT_NAME}] Failed to update comment reply tree.`, error)
+    }
   })
 }
 
@@ -1477,6 +1502,7 @@ function buildCommentReplyTreeOrder(
   }
 
   rootNodes.forEach(node => visitNode(node, 0))
+  // 兜底遍历循环引用等没有根的分支，确保每个渲染器都恰好处理一次。
   nodes
     .filter(node => !visitedRenderers.has(node.renderer))
     .sort(compareCommentReplyTreeNodes)
@@ -1486,6 +1512,7 @@ function buildCommentReplyTreeOrder(
 }
 
 export function updateCommentReplyTree(component: any) {
+  pendingCommentReplyTreeLayoutUpdates.delete(component)
   const root = component?.shadowRoot as ShadowRoot | null | undefined
   if (!root)
     return
@@ -1522,12 +1549,10 @@ export function updateCommentReplyTree(component: any) {
 
   const replyRenderers = Array.from(replyContainer.children)
     .filter(isCommentReplyRenderer)
-  const state = existingState ?? getCommentReplyTreeState(component)
-  syncCommentReplyCrossPageMeta(getCommentReplyPaginationIdentity(component), state)
+  const state = getCommentReplyTreeState(component)
   // 分页缓存中的其他页不会出现在当前 DOM，但其中的 parent/root 关系
   // 仍应参与树解析，避免切页后出现「评论不在本页或已丢失」的空占位。
   paginationState?.pages.forEach(page => cacheCommentReplyTreeMetaList(state, page))
-  pageCache?.pages.forEach(page => cacheCommentReplyTreeMetaList(state, page))
   getCommentReplyInvisibleIds(component).forEach(rpid => state.replyMetaByRpid.delete(rpid))
   replyRenderers.forEach(renderer => getCommentReplyOriginalOrder(state, renderer))
 
@@ -1609,7 +1634,7 @@ export function updateCommentReplyTree(component: any) {
     const replyItem = getCommentReplyData(replyRenderer)
     // 同步 data + DOM 正文进缓存，翻页后仍可引用父评摘要
     const fromDomMessage = getCommentRendererMessageText(replyRenderer)
-    const cachedMeta = cacheCommentReplyTreeMeta(state, replyItem, { messageText: fromDomMessage })
+    const cachedMeta = cacheCommentReplyTreeMeta(state.replyMetaByRpid, replyItem, { messageText: fromDomMessage })
     const rpid = getReplyRpid(replyItem) ?? null
     // 当前页 data 偶发缺字段时回退到跨页缓存
     const parentRpid = getReplyParentRpid(replyItem) ?? cachedMeta?.parentRpid ?? null
@@ -1629,9 +1654,7 @@ export function updateCommentReplyTree(component: any) {
     }
   })
 
-  syncCommentReplyCrossPageMeta(getCommentReplyPaginationIdentity(component), state)
-
-  // 第二次同步会合并其他 renderer 的缓存，再移除本地已删除/隐藏的回复。
+  // DOM 兜底数据也可能来自已隐藏的回复。
   getCommentReplyInvisibleIds(component).forEach(rpid => state.replyMetaByRpid.delete(rpid))
   addMissingCommentReplyTreeParents(nodes, state.replyMetaByRpid, replyContainer)
   const orderedNodes = buildCommentReplyTreeOrder(nodes, state.replyMetaByRpid)
@@ -1684,14 +1707,6 @@ export function updateCommentReplyTree(component: any) {
       parentRpid: node.parentRpid,
       show: showOffpageLabel,
     })
-  })
-  // 未进入树序的节点恢复显示
-  const orderedRenderers = new Set(orderedNodes.map(({ node }) => node.renderer))
-  replyRenderers.forEach((replyRenderer) => {
-    if (!orderedRenderers.has(replyRenderer)) {
-      setCommentReplyAtPrefixHidden(replyRenderer, false)
-      clearCommentReplyOffpageParentLabel(replyRenderer)
-    }
   })
   if (showGuides) {
     renderCommentReplyTreeGuides(
@@ -1751,11 +1766,9 @@ export function scheduleCommentReplyDeepLinkSettlement(reason: 'immediate' | 'ha
   if (!getCommentReplyDeepLinkId() || getCommentReplyTreeMode() === null)
     return
 
-  // 已在结算窗口：只做轻量刷新，避免每条回复 update 重置长定时器
-  if (commentReplyDeepLinkSettleTimers.length > 0 && reason !== 'immediate') {
-    onCommentReplyDeepLinkScrollOrResize()
+  // 单条回复的更新已经按楼层调度，不再因此重绘全页所有回复树。
+  if (commentReplyDeepLinkSettleTimers.length > 0 && reason !== 'immediate')
     return
-  }
 
   clearCommentReplyDeepLinkSettlement()
   // 覆盖：首屏渲染、展开楼中楼、滚动动画、高亮样式、图片解码
@@ -1804,10 +1817,9 @@ function onCommentReplyDeepLinkScrollOrResize() {
 
 export function initDeepLinkListeners() {
   window.addEventListener('hashchange', () => {
+    clearCommentReplyDeepLinkSettlement()
     if (getCommentReplyDeepLinkId())
       scheduleCommentReplyDeepLinkSettlement('hash')
-    else
-      clearCommentReplyDeepLinkSettlement()
   })
   window.addEventListener('scroll', onCommentReplyDeepLinkScrollOrResize, { passive: true, capture: true })
   window.addEventListener('resize', onCommentReplyDeepLinkScrollOrResize, { passive: true })

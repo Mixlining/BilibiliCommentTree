@@ -1,4 +1,5 @@
 import type { CommentReplyInteractionState, CommentReplyLayoutReservation, CommentReplyPaginationState } from './constants'
+import type { CommentReplyPageCache } from './pageCache'
 import { getCommentReplyTreeMode, isCommentReplyLoadMoreEnabled } from '../settings'
 import { showErrorToast } from '../ui/status'
 import {
@@ -31,12 +32,10 @@ import {
   getReplyRpid,
   isCommentReplyRenderer,
 } from './dom'
-import {
-  getCommentReplyPageCache,
-  rememberCommentReplyPages,
-} from './pageCache'
+import { getCommentReplyPageCache } from './pageCache'
 import {
   clearCommentReplyTreeState,
+  rememberCommentReplyRelations,
   updateCommentReplyTree,
 } from './tree'
 
@@ -107,6 +106,52 @@ export function restoreCommentReplyPaginationHead(component: any) {
   head.parentElement?.querySelector(`#${COMMENT_REPLY_PAGE_HEAD_ID}`)?.remove()
 }
 
+export function rememberCommentReplyPages(renderer: any, cache: CommentReplyPageCache) {
+  const state = commentReplyPaginationStates.get(renderer)
+  const invisibleIds = getCommentReplyInvisibleIds(renderer)
+  if (invisibleIds.size) {
+    cache.updateReplies(replies => replies.filter(reply => !invisibleIds.has(getReplyRpid(reply) ?? '')))
+  }
+  if (renderer.showPagination !== true || renderer.showSpinner || state?.loading)
+    return
+  const page = Number(renderer.currentPage) || 1
+  // 累计列表并非完整单页，不能当作当前页写进缓存。
+  const replies = state?.mergedList === renderer.list ? state?.pages.get(page) : renderer.list
+  if (Array.isArray(replies)) {
+    // 原生组件可能原地修改 list，缓存保留独立的单页数组。
+    const visible = replies.filter(reply => !invisibleIds.has(getReplyRpid(reply) ?? ''))
+    cache.remember(page, visible)
+    rememberCommentReplyRelations(renderer, visible)
+  }
+}
+
+/** 选页后只展示目标页，释放累计旧页前保留相邻页，避免随后空闲预取重复请求。 */
+function preserveAdjacentCommentReplyPages(
+  renderer: any,
+  state: CommentReplyPaginationState,
+  cache: CommentReplyPageCache | undefined,
+  targetPage: number,
+  invisibleIds: Set<string>,
+) {
+  if (!cache)
+    return
+  for (const neighborPage of [targetPage - 1, targetPage + 1]) {
+    if (cache.get(neighborPage))
+      continue
+    const neighbor = state.pages.get(neighborPage)
+    if (!Array.isArray(neighbor))
+      continue
+    const visible = restoreCommentReplyInteractionState(
+      state,
+      invisibleIds.size
+        ? neighbor.filter(reply => !invisibleIds.has(getReplyRpid(reply) ?? ''))
+        : neighbor.slice(),
+    )
+    cache.remember(neighborPage, visible)
+    rememberCommentReplyRelations(renderer, visible)
+  }
+}
+
 async function jumpToCommentReplyPage(renderer: any, page: number) {
   const state = isCommentReplyLoadMoreEnabled()
     ? getCommentReplyPaginationState(renderer)
@@ -128,19 +173,21 @@ async function jumpToCommentReplyPage(renderer: any, page: number) {
   }
   if (page === previousPage && !state?.mergedList) {
     updateCommentReplyPaginationHead(renderer)
-    prefetchOtherCommentReplyPages(renderer)
+    prefetchAdjacentCommentReplyPages(renderer)
     return
   }
   const scrollSnapshot = captureCommentReplyScrollSnapshot(renderer)
   // 已访问过的页直接从缓存恢复，避免再次请求时 B 站暂时只返回当前页，
   // 也避免切页过程中旧回复短暂消失导致树关系被判定为「不在本页」。
   {
-    const cachedPage = cache?.pages.get(page) ?? state?.pages.get(page)
+    const cachedPage = cache?.get(page) ?? state?.pages.get(page)
     if (cachedPage) {
       const invisibleIds = getCommentReplyInvisibleIds(renderer)
       const visiblePage = cachedPage.filter(reply => !invisibleIds.has(getReplyRpid(reply) ?? ''))
       const restoredPage = state ? restoreCommentReplyInteractionState(state, visiblePage) : visiblePage
       if (state) {
+        preserveAdjacentCommentReplyPages(renderer, state, cache, page, invisibleIds)
+        state.pages.clear()
         state.pages.set(page, restoredPage)
         state.currentPage = page
         state.mergedList = restoredPage
@@ -152,7 +199,7 @@ async function jumpToCommentReplyPage(renderer: any, page: number) {
       scheduleCommentReplyPaginationTreeUpdate(renderer)
       restoreCommentReplyScrollSnapshot(scrollSnapshot)
       updateCommentReplyPaginationHead(renderer)
-      prefetchOtherCommentReplyPages(renderer)
+      prefetchAdjacentCommentReplyPages(renderer)
       return
     }
   }
@@ -189,22 +236,29 @@ async function jumpToCommentReplyPage(renderer: any, page: number) {
     updateCommentReplyPaginationHead(renderer)
     if (identity === getCommentReplyPaginationIdentity(renderer)
       && Number(renderer.currentPage) === page && !renderer.showSpinner) {
-      prefetchOtherCommentReplyPages(renderer)
+      prefetchAdjacentCommentReplyPages(renderer)
     }
   }
 }
 
-function prefetchOtherCommentReplyPages(renderer: any) {
+function prefetchAdjacentCommentReplyPages(renderer: any) {
   const cache = getCommentReplyPageCache(renderer)
   if (!cache || getCommentReplyTreeMode() === null)
     return
   rememberCommentReplyPages(renderer, cache)
   const identity = getCommentReplyPaginationIdentity(renderer)
   const [oid, type, root] = identity.split('|')
-  const isActive = () => renderer.isConnected && renderer.showPagination === true
-    && getCommentReplyTreeMode() !== null && identity === getCommentReplyPaginationIdentity(renderer)
+  const currentPage = Number(renderer.currentPage) || 1
+  const isActive = () => renderer.isConnected
+    && !document.hidden
+    && !renderer.showSpinner
+    && !commentReplyPaginationStates.get(renderer)?.expandAllLoading
+    && (Number(renderer.currentPage) || 1) === currentPage
+    && renderer.showPagination === true
+    && getCommentReplyTreeMode() !== null
+    && identity === getCommentReplyPaginationIdentity(renderer)
   const refreshParents = (replies?: any[]) => {
-    if (!isActive() || commentReplyPaginationStates.get(renderer)?.loading || renderer.showSpinner)
+    if (!isActive() || commentReplyPaginationStates.get(renderer)?.loading)
       return
     const missing = renderer.shadowRoot?.querySelectorAll('.bewly-comment-missing-parent') as NodeListOf<HTMLElement> | undefined
     if (!missing?.length)
@@ -216,8 +270,15 @@ function prefetchOtherCommentReplyPages(renderer: any) {
     updateCommentReplyTree(renderer)
     restoreCommentReplyScrollSnapshot(snapshot)
   }
-  void cache.prefetch({ oid, type, root, totalPage: getCommentReplyTotalPage(renderer) }, isActive, refreshParents)
-    .catch((error: unknown) => console.warn(`[${SCRIPT_NAME}] Failed to cache other reply pages.`, error))
+  void cache.prefetch(
+    { oid, type, root, currentPage, totalPage: getCommentReplyTotalPage(renderer) },
+    isActive,
+    (replies) => {
+      rememberCommentReplyRelations(renderer, replies)
+      refreshParents(replies)
+    },
+  )
+    .catch((error: unknown) => console.warn(`[${SCRIPT_NAME}] Failed to cache adjacent reply pages.`, error))
     .finally(() => refreshParents())
   refreshParents()
 }
@@ -423,22 +484,24 @@ export function syncRenderedCommentReplyInteraction(actionRenderer: any) {
   if (!rpid || !interaction || !repliesRenderer)
     return
 
-  const nextList = applyCommentReplyInteractionToList(repliesRenderer.list, rpid, interaction)
-  if (nextList !== repliesRenderer.list)
+  const previousList = repliesRenderer.list
+  const nextList = applyCommentReplyInteractionToList(previousList, rpid, interaction)
+  if (nextList !== previousList)
     repliesRenderer.list = nextList
 
-  getCommentReplyPageCache(repliesRenderer)?.pages.forEach((page, pageNumber, pages) => {
-    const nextPage = applyCommentReplyInteractionToList(page, rpid, interaction)
-    if (nextPage && nextPage !== page)
-      pages.set(pageNumber, nextPage)
-  })
+  getCommentReplyPageCache(repliesRenderer)?.updateReplies(
+    page => applyCommentReplyInteractionToList(page, rpid, interaction) ?? page,
+  )
   const state = commentReplyPaginationStates.get(repliesRenderer)
   if (!state)
     return
   const interactionByRpid = state.interactionByRpid ?? new Map()
   interactionByRpid.set(rpid, interaction)
   state.interactionByRpid = interactionByRpid
-  state.mergedList = applyCommentReplyInteractionToList(state.mergedList, rpid, interaction)
+  // 单页缓存靠引用识别累计列表。点赞后仍须共用同一数组，避免将多页误存为当前页。
+  state.mergedList = state.mergedList === previousList
+    ? nextList
+    : applyCommentReplyInteractionToList(state.mergedList, rpid, interaction)
   state.collapsedList = applyCommentReplyInteractionToList(state.collapsedList, rpid, interaction)
   if (state.pending) {
     state.pending.beforeList = applyCommentReplyInteractionToList(
@@ -598,6 +661,7 @@ function expandAllCommentReplies(renderer: any): Promise<void> {
   if (state.expandAllLoading)
     return state.expandAllLoading
 
+  getCommentReplyPageCache(renderer)?.stop()
   state.allRepliesExpanded = false
   state.frozenTreeIndentStep = undefined
   state.expandAllLayoutKey = undefined
@@ -919,17 +983,14 @@ function scheduleCommentReplyPaginationTreeUpdate(
     throw error
   }
   requestAnimationFrame(() => requestAnimationFrame(() => {
-    try {
-      if (
-        renderer.isConnected
-        && getCommentReplyTreeMode() !== null
-        && (commentReplyTreeEpochs.get(renderer) ?? 0) === treeEpoch
-      ) {
-        updateCommentReplyTree(renderer)
-      }
-    }
-    finally {
-      releaseCommentReplyLayoutReservation(layoutReservation)
+    // 先释放加载期占位高度，再重算树状线条与吸底栏状态，避免沿用旧高度误判溢出。
+    releaseCommentReplyLayoutReservation(layoutReservation)
+    if (
+      renderer.isConnected
+      && getCommentReplyTreeMode() !== null
+      && (commentReplyTreeEpochs.get(renderer) ?? 0) === treeEpoch
+    ) {
+      updateCommentReplyTree(renderer)
     }
   }))
 }
@@ -945,6 +1006,7 @@ export function patchCommentReplyPaginationPrototype(classConstructor: any) {
       configurable: true,
       writable: true,
       value(this: any, ...args: any[]) {
+        getCommentReplyPageCache(this)?.stop()
         if (!isCommentReplyLoadMoreEnabled()) {
           clearCommentReplyPaginationState(this, true)
           return Reflect.apply(originalGetList, this, args)
@@ -1035,6 +1097,10 @@ export function patchCommentReplyPaginationPrototype(classConstructor: any) {
                 this.list.filter((reply: any) => !latestInvisibleIds.has(getReplyRpid(reply) ?? '')),
               )
               const page = getNewCommentReplyPage(retainedBeforeList, loadedList)
+              if (pageJump) {
+                preserveAdjacentCommentReplyPages(this, state, getCommentReplyPageCache(this), pending.page, latestInvisibleIds)
+                state.pages.clear()
+              }
               state.pages.forEach((cachedPage, pageNumber) => {
                 state.pages.set(
                   pageNumber,
