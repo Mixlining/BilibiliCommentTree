@@ -1,6 +1,6 @@
 # AGENTS.md
 
-BilibiliCommentTree：B 站评论区树状排序与折叠的 Tampermonkey userscript（Vite + vite-plugin-monkey + TypeScript + SCSS，包管理用 `pnpm`）。代码抽取自 BewlyCat 扩展 `src/inject/index.ts` 的原生评论区树状改造部分。
+BilibiliCommentTree：B 站评论区树状排序与折叠的 Tampermonkey userscript（Vite + vite-plugin-monkey + TypeScript + SCSS，包管理用 `pnpm`）。代码抽取自 [BewlyCat](https://github.com/keleus/BewlyCat)  扩展 `src/inject/index.ts` 的原生评论区树状改造部分。
 
 ## 命令
 
@@ -32,3 +32,8 @@ BilibiliCommentTree：B 站评论区树状排序与折叠的 Tampermonkey usersc
 - 标头遵循 Conventional Commits：`<type>(<scope>)!: <description>`；`scope` 和 `!` 可选
 - 支持的 `type`：`feat` / `fix` / `docs` / `style` / `refactor` / `perf` / `test` / `build` / `ci` / `chore` / `revert` / `merge`
 - 冒号后说明用中文，准确概括改动
+
+## 同步上游更改和定制化要求
+
+* 定制化改造时, 从第一性原理出发, 理解用户需求进行改造
+* 同步上游时, 对于来源于上游相关代码文件的部分代码,尽量少做大规模变更与重写; 对于本项目定制改造的其他代码文件, 从第一性原理出发进行改造, 改造完做好静态消融实验, 不额外新增不必要的设计、封装、抽象

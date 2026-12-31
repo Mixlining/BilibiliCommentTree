@@ -1,6 +1,7 @@
 import type { CommentReplyInteractionState, CommentReplyLayoutReservation, CommentReplyPaginationState } from './constants'
 import type { CommentReplyPageCache } from './pageCache'
 import { getCommentReplyTreeMode, isCommentReplyLoadMoreEnabled } from '../settings'
+import { resolveMergedCommentReplyFold, resolvePendingCommentReplyFoldTransition, sanitizeCommentReplyFoldForCache } from '../shared/treeGeometry'
 import { showErrorToast } from '../ui/status'
 import {
   ALL_PAGES_TEXT,
@@ -27,8 +28,10 @@ import {
   findCommentPropertyDescriptor,
   findCommentRepliesRendererHost,
   getCommentReplyData,
+  getCommentReplyDataScope,
   getCommentReplyInvisibleIds,
   getCommentReplyPaginationIdentity,
+  getCommentReplyUserScope,
   getReplyRpid,
   isCommentReplyRenderer,
 } from './dom'
@@ -38,6 +41,42 @@ import {
   rememberCommentReplyRelations,
   updateCommentReplyTree,
 } from './tree'
+
+interface CommentReplyConfirmedSnapshot {
+  scope: string
+  page: number
+  list: any[]
+  fold: any | null
+}
+
+interface CommentReplyActiveListBaseline {
+  scope: string
+  list: unknown
+  interactions?: Map<string, CommentReplyInteractionState>
+}
+
+interface CommentReplyRequestQueue {
+  /** 每次新请求、原生收起或失效操作递增；用于取消排队中的旧意图并识别过期在途请求。 */
+  epoch: number
+  /** 同一 renderer 的串行执行链尾（永远 fulfilled，失败不卡队）。 */
+  tail: Promise<void> | null
+  /** 当前已入队且尚未完成结算的请求数，用于阻塞中间态缓存写入。 */
+  pendingCount: number
+  /** 当前在途原生 getList 的 list 基准与期间本地交互，用于区分扩展回写与原站写入。 */
+  activeListBaseline?: CommentReplyActiveListBaseline
+  /** 最近一次原生 handleRevert 后的收起态快照，供累计与分页模式迟到请求恢复。 */
+  revertedSnapshot?: {
+    scope: string
+    list: any[]
+  }
+}
+
+const commentReplyRendererDataScopes = new WeakMap<object, string>()
+const commentReplyConfirmedSnapshots = new WeakMap<object, CommentReplyConfirmedSnapshot>()
+const commentReplyRequestQueues = new WeakMap<object, CommentReplyRequestQueue>()
+const commentReplyFoldHooked = new WeakSet<object>()
+const commentReplyActiveInFlightFolds = new WeakSet<object>()
+const commentReplySettledInFlightFolds = new WeakSet<object>()
 
 export function updateCommentReplyPaginationHead(component: any) {
   const head = component?.shadowRoot?.querySelector('#pagination-head') as HTMLElement | null | undefined
@@ -107,20 +146,67 @@ export function restoreCommentReplyPaginationHead(component: any) {
 }
 
 export function rememberCommentReplyPages(renderer: any, cache: CommentReplyPageCache) {
+  const currentScope = getCommentReplyDataScope(renderer)
+  const ownerScope = commentReplyRendererDataScopes.get(renderer)
+  // 身份或账号变更后、新身份尚未完成有效请求前，renderer 上的 list/fold 仍属旧身份，禁止写入新缓存。
+  if (ownerScope && ownerScope !== currentScope)
+    return
+  if (!ownerScope)
+    commentReplyRendererDataScopes.set(renderer, currentScope)
+
   const state = commentReplyPaginationStates.get(renderer)
   const invisibleIds = getCommentReplyInvisibleIds(renderer)
   if (invisibleIds.size) {
-    cache.updateReplies(replies => replies.filter(reply => !invisibleIds.has(getReplyRpid(reply) ?? '')))
+    cache.updateReplies(replies =>
+      replies.filter(reply => !invisibleIds.has(getReplyRpid(reply) ?? '')),
+    )
   }
-  if (renderer.showPagination !== true || renderer.showSpinner || state?.loading)
+  if (
+    renderer.showPagination !== true
+    || renderer.showSpinner
+    || state?.loading
+    || hasActiveCommentReplyRequest(renderer)
+  ) {
     return
+  }
   const page = Number(renderer.currentPage) || 1
+  const isMergedView = state?.mergedList === renderer.list
   // 累计列表并非完整单页，不能当作当前页写进缓存。
-  const replies = state?.mergedList === renderer.list ? state?.pages.get(page) : renderer.list
+  const replies = isMergedView ? state?.pages.get(page) : renderer.list
   if (Array.isArray(replies)) {
     // 原生组件可能原地修改 list，缓存保留独立的单页数组。
     const visible = replies.filter(reply => !invisibleIds.has(getReplyRpid(reply) ?? ''))
-    cache.remember(page, visible)
+    const hasFoldProperty = 'fold' in renderer
+    let foldMeta: { hasFoldMeta: boolean, fold: any | null } | undefined
+    if (hasFoldProperty) {
+      if (isMergedView) {
+        if (state?.pageFolds?.has(page)) {
+          const pageFold = state.pageFolds.get(page)
+          const syncedFold
+            = pageFold
+              && renderer.fold
+              && !renderer.fold.loading
+              && pageFold.paginationStr
+              && pageFold.paginationStr === renderer.fold.paginationStr
+              ? renderer.fold
+              : pageFold
+          foldMeta = {
+            hasFoldMeta: true,
+            fold: renderer.user ? sanitizeCommentReplyFoldForCache(syncedFold) : null,
+          }
+        }
+        else {
+          foldMeta = { hasFoldMeta: false, fold: null }
+        }
+      }
+      else {
+        foldMeta = {
+          hasFoldMeta: true,
+          fold: renderer.user ? sanitizeCommentReplyFoldForCache(renderer.fold) : null,
+        }
+      }
+    }
+    cache.remember(page, visible, foldMeta)
     rememberCommentReplyRelations(renderer, visible)
   }
 }
@@ -135,8 +221,14 @@ function preserveAdjacentCommentReplyPages(
 ) {
   if (!cache)
     return
+  const hasFoldProperty = 'fold' in renderer
   for (const neighborPage of [targetPage - 1, targetPage + 1]) {
-    if (cache.get(neighborPage))
+    const existing = cache.getEntry(neighborPage)
+    const neighborFold = hasFoldProperty ? state.pageFolds?.get(neighborPage) : undefined
+    const hasNewerLoadedFold = Boolean(
+      hasFoldProperty && neighborFold?.loaded && !existing?.fold?.loaded,
+    )
+    if (existing && (!hasFoldProperty || (existing.hasFoldMeta && !hasNewerLoadedFold)))
       continue
     const neighbor = state.pages.get(neighborPage)
     if (!Array.isArray(neighbor))
@@ -147,54 +239,125 @@ function preserveAdjacentCommentReplyPages(
         ? neighbor.filter(reply => !invisibleIds.has(getReplyRpid(reply) ?? ''))
         : neighbor.slice(),
     )
-    cache.remember(neighborPage, visible)
+    const foldMeta = hasFoldProperty
+      ? state.pageFolds?.has(neighborPage)
+        ? {
+            hasFoldMeta: true,
+            fold: renderer.user
+              ? sanitizeCommentReplyFoldForCache(state.pageFolds.get(neighborPage))
+              : null,
+          }
+        : { hasFoldMeta: false, fold: null }
+      : undefined
+    cache.remember(neighborPage, visible, foldMeta)
     rememberCommentReplyRelations(renderer, visible)
   }
 }
 
 async function jumpToCommentReplyPage(renderer: any, page: number) {
-  const state = isCommentReplyLoadMoreEnabled()
-    ? getCommentReplyPaginationState(renderer)
-    : commentReplyPaginationStates.get(renderer)
-  if (!Number.isInteger(page) || page < 1 || page > getCommentReplyTotalPage(renderer)
-    || renderer.showPagination !== true || renderer.showSpinner
-    || state?.loading || state?.expandAllLoading) {
+  const identity = getCommentReplyPaginationIdentity(renderer)
+  const userScope = getCommentReplyUserScope(renderer)
+  const currentScope = `${identity}|${userScope}`
+  const ownerScope = commentReplyRendererDataScopes.get(renderer)
+  const existingState = commentReplyPaginationStates.get(renderer)
+  const scopeChanged = Boolean(
+    (ownerScope && ownerScope !== currentScope)
+    || (existingState
+      && (existingState.identity !== identity || existingState.userScope !== userScope)),
+  )
+  let state = existingState
+  if (isCommentReplyLoadMoreEnabled()) {
+    state = getCommentReplyPaginationState(renderer)
+  }
+  else if (scopeChanged && state) {
+    // 模式和账号可能在同一帧变化，不能命中旧账号尚未清理的累计页。
+    clearCommentReplyPaginationState(renderer, false)
+    state = undefined
+  }
+  if (
+    !Number.isInteger(page)
+    || page < 1
+    || page > getCommentReplyTotalPage(renderer)
+    || renderer.showPagination !== true
+    || renderer.showSpinner
+    || state?.loading
+    || state?.expandAllLoading
+  ) {
     updateCommentReplyPaginationHead(renderer)
     return
   }
+  if (scopeChanged && 'fold' in renderer)
+    renderer.fold = null
   const previousPage = Number(renderer.currentPage) || 1
-  const previousList = Array.isArray(renderer.list) ? renderer.list.slice() : []
-  const identity = getCommentReplyPaginationIdentity(renderer)
   const cache = getCommentReplyPageCache(renderer)
   if (cache) {
-    rememberCommentReplyPages(renderer, cache)
+    if (!scopeChanged)
+      rememberCommentReplyPages(renderer, cache)
     // 用户选页优先于后台预取；迟到的旧请求不能覆盖选中的页。
     cache.stop()
   }
-  if (page === previousPage && !state?.mergedList) {
+  if (page === previousPage && !state?.mergedList && !scopeChanged) {
+    if (!renderer.user && 'fold' in renderer)
+      renderer.fold = null
     updateCommentReplyPaginationHead(renderer)
     prefetchAdjacentCommentReplyPages(renderer)
     return
   }
   const scrollSnapshot = captureCommentReplyScrollSnapshot(renderer)
+  const queue = getCommentReplyRequestQueue(renderer)
   // 已访问过的页直接从缓存恢复，避免再次请求时 B 站暂时只返回当前页，
   // 也避免切页过程中旧回复短暂消失导致树关系被判定为「不在本页」。
+  // 折叠元数据未知时回退原生请求，避免误清空原生折叠入口。
   {
-    const cachedPage = cache?.get(page) ?? state?.pages.get(page)
-    if (cachedPage) {
+    const hasFoldProperty = 'fold' in renderer
+    const cachedEntry = cache?.getEntry(page)
+    const statePage = state?.pages.get(page)
+    const hasStateFold = Boolean(state?.pageFolds?.has(page))
+    const cachedPage = cachedEntry?.replies ?? statePage
+    const foldMetaKnown = !hasFoldProperty
+      ? true
+      : Boolean(cachedEntry?.hasFoldMeta || hasStateFold)
+    if (cachedPage && foldMetaKnown) {
       const invisibleIds = getCommentReplyInvisibleIds(renderer)
-      const visiblePage = cachedPage.filter(reply => !invisibleIds.has(getReplyRpid(reply) ?? ''))
-      const restoredPage = state ? restoreCommentReplyInteractionState(state, visiblePage) : visiblePage
+      const visiblePage = cachedPage.filter(
+        reply => !invisibleIds.has(getReplyRpid(reply) ?? ''),
+      )
+      const restoredPage = state
+        ? restoreCommentReplyInteractionState(state, visiblePage)
+        : visiblePage
+      const rawFold = hasStateFold
+        ? state?.pageFolds?.get(page)
+        : cachedEntry?.hasFoldMeta
+          ? cachedEntry.fold
+          : null
+      const restoredFold
+        = hasFoldProperty && renderer.user ? sanitizeCommentReplyFoldForCache(rawFold) : null
       if (state) {
+        // 选页后只展示目标页；释放累计旧页前保留相邻页进单页缓存，避免随后空闲预取重复请求。
         preserveAdjacentCommentReplyPages(renderer, state, cache, page, invisibleIds)
         state.pages.clear()
         state.pages.set(page, restoredPage)
+        state.pageFolds?.clear()
+        if (hasFoldProperty)
+          (state.pageFolds ??= new Map()).set(page, restoredFold)
         state.currentPage = page
         state.mergedList = restoredPage
+        state.mergedFold = hasFoldProperty ? restoredFold : undefined
         state.allRepliesExpanded = false
       }
       renderer.currentPage = page
       renderer.list = restoredPage
+      if (hasFoldProperty)
+        renderer.fold = restoredFold
+      queue.epoch += 1
+      queue.revertedSnapshot = undefined
+      commentReplyRendererDataScopes.set(renderer, currentScope)
+      commentReplyConfirmedSnapshots.set(renderer, {
+        scope: currentScope,
+        page,
+        list: restoredPage,
+        fold: hasFoldProperty ? restoredFold : null,
+      })
       renderer.requestUpdate?.()
       scheduleCommentReplyPaginationTreeUpdate(renderer)
       restoreCommentReplyScrollSnapshot(scrollSnapshot)
@@ -209,34 +372,50 @@ async function jumpToCommentReplyPage(renderer: any, page: number) {
       allRepliesExpanded: state?.allRepliesExpanded,
     }
   }
+  else if (!scopeChanged && !queue.pendingCount && Array.isArray(renderer.list)) {
+    // 脚本可能接管已展开的原生分页。首次选页也要能恢复原页，并保留请求期间的点赞和折叠操作。
+    commentReplyConfirmedSnapshots.set(renderer, {
+      scope: currentScope,
+      page: previousPage,
+      list: renderer.list.slice(),
+      fold: renderer.user ? renderer.fold ?? null : null,
+    })
+  }
+  // 原生 handleChangePage 会同步发起 getList 并推进序号。被取代的操作不再回滚、提示或校正滚动。
+  let requestEpoch: number | undefined
+  const isCurrentJump = () => renderer.isConnected
+    && currentScope === getCommentReplyDataScope(renderer)
+    && (requestEpoch === undefined || queue.epoch === requestEpoch)
   try {
-    const result = renderer.handleChangePage({ idx: page - 1, clickable: true })
+    // 原生分页可能忽略同页请求，但账号或楼层变化后，同一页码也要重新取数。
+    const result = scopeChanged && page === previousPage && typeof renderer.getList === 'function'
+      ? renderer.getList()
+      : renderer.handleChangePage({ idx: page - 1, clickable: true })
+    requestEpoch = queue.epoch
     updateCommentReplyPaginationHead(renderer)
     await result
-    const currentState = commentReplyPaginationStates.get(renderer)
-    if (currentState?.loading)
-      await currentState.loading
+    if (isCurrentJump() && state?.loading)
+      await state.loading
   }
   catch (error) {
-    if (!isCommentReplyLoadMoreEnabled() && renderer.showPagination === true
-      && identity === getCommentReplyPaginationIdentity(renderer)) {
-      renderer.currentPage = previousPage
-      renderer.list = previousList
-      renderer.requestUpdate?.()
-    }
+    if (!isCurrentJump())
+      return
+    if (!isCommentReplyLoadMoreEnabled() && renderer.showPagination === true)
+      restoreAfterFailedCommentReplyRequest(renderer)
     console.warn(`[${SCRIPT_NAME}] Failed to change comment reply page.`, error)
     showErrorToast(`第 ${page} 页回复加载失败，请稍后重试`)
   }
   finally {
-    if (state)
-      state.pageJump = undefined
-    if (!renderer.isConnected || identity !== getCommentReplyPaginationIdentity(renderer))
+    if (!isCurrentJump()) {
       scrollSnapshot.controller.abort()
-    restoreCommentReplyScrollSnapshot(scrollSnapshot)
-    updateCommentReplyPaginationHead(renderer)
-    if (identity === getCommentReplyPaginationIdentity(renderer)
-      && Number(renderer.currentPage) === page && !renderer.showSpinner) {
-      prefetchAdjacentCommentReplyPages(renderer)
+    }
+    else {
+      if (state)
+        state.pageJump = undefined
+      restoreCommentReplyScrollSnapshot(scrollSnapshot)
+      updateCommentReplyPaginationHead(renderer)
+      if (Number(renderer.currentPage) === page && !renderer.showSpinner)
+        prefetchAdjacentCommentReplyPages(renderer)
     }
   }
 }
@@ -247,6 +426,7 @@ function prefetchAdjacentCommentReplyPages(renderer: any) {
     return
   rememberCommentReplyPages(renderer, cache)
   const identity = getCommentReplyPaginationIdentity(renderer)
+  const userScope = getCommentReplyUserScope(renderer)
   const [oid, type, root] = identity.split('|')
   const currentPage = Number(renderer.currentPage) || 1
   const isActive = () => renderer.isConnected
@@ -257,6 +437,7 @@ function prefetchAdjacentCommentReplyPages(renderer: any) {
     && renderer.showPagination === true
     && getCommentReplyTreeMode() !== null
     && identity === getCommentReplyPaginationIdentity(renderer)
+    && userScope === getCommentReplyUserScope(renderer)
   const refreshParents = (replies?: any[]) => {
     if (!isActive() || commentReplyPaginationStates.get(renderer)?.loading)
       return
@@ -271,7 +452,7 @@ function prefetchAdjacentCommentReplyPages(renderer: any) {
     restoreCommentReplyScrollSnapshot(snapshot)
   }
   void cache.prefetch(
-    { oid, type, root, currentPage, totalPage: getCommentReplyTotalPage(renderer) },
+    { oid, type, root, currentPage, totalPage: getCommentReplyTotalPage(renderer), hasUser: Boolean(renderer.user) },
     isActive,
     (replies) => {
       rememberCommentReplyRelations(renderer, replies)
@@ -287,10 +468,34 @@ export function clearCommentReplyPaginationState(renderer: any, restoreCurrentPa
   const state = commentReplyPaginationStates.get(renderer)
   if (!state)
     return
+  const scope = `${state.identity}|${state.userScope}`
+  const scopeChanged = scope !== getCommentReplyDataScope(renderer)
+  const isMergedView = state.mergedList && renderer.list === state.mergedList
+  // 切换模式时只清除仍由旧身份持有的累计列表，不能把旧单页确认为新身份的快照。
+  if (scopeChanged && isMergedView)
+    renderer.list = []
   const original = state.pages.get(state.currentPage)
-  if (restoreCurrentPage && state.mergedList && renderer.list === state.mergedList && original) {
-    renderer.list = original.slice()
+  if (restoreCurrentPage && !scopeChanged && isMergedView && original) {
+    const restoredList = original.slice()
+    renderer.list = restoredList
+    if ('fold' in renderer && state.pageFolds?.has(state.currentPage)) {
+      const pageFold = state.pageFolds.get(state.currentPage)
+      renderer.fold = resolveMergedCommentReplyFold(renderer.fold, pageFold, {
+        hasUser: Boolean(renderer.user),
+        pageJump: renderer.fold?.paginationStr !== pageFold?.paginationStr,
+      })
+    }
+    commentReplyConfirmedSnapshots.set(renderer, {
+      scope,
+      page: state.currentPage,
+      list: restoredList,
+      fold: 'fold' in renderer ? (renderer.user ? renderer.fold : null) : null,
+    })
     renderer.requestUpdate?.()
+  }
+  else if ((scopeChanged || !restoreCurrentPage || !renderer.user) && 'fold' in renderer) {
+    // 评论身份/账号切换或登出时立即清空旧折叠区，避免残留到新会话或污染新账号缓存。
+    renderer.fold = null
   }
   releaseCommentReplyLayoutReservation(state.pending?.layoutReservation)
   state.pending = undefined
@@ -298,9 +503,11 @@ export function clearCommentReplyPaginationState(renderer: any, restoreCurrentPa
   state.expandAllLoading = undefined
   state.frozenTreeIndentStep = undefined
   state.expandAllLayoutKey = undefined
+  state.mergedFold = undefined
   renderer.removeAttribute?.(COMMENT_REPLY_EXPAND_ALL_LOADING_ATTRIBUTE)
   renderer.removeAttribute?.('aria-busy')
   state.pages.clear()
+  state.pageFolds?.clear()
   commentReplyPaginationStates.delete(renderer)
   // 切换分页模式或评论身份时立即刷新，不再等旧 Promise 结算。
   renderer.requestUpdate?.()
@@ -320,6 +527,9 @@ export function invalidateCommentReplyPaginationLoading(renderer: any) {
     state.mergedList = mergeCommentReplyPaginationPages(state)
   if (state.mergedList)
     renderer.list = state.mergedList
+  if ('fold' in renderer && state.pending)
+    state.mergedFold = state.pending.beforeFold
+  getCommentReplyRequestQueue(renderer).epoch += 1
   state.pending = undefined
   state.loading = undefined
   renderer.requestUpdate?.()
@@ -336,6 +546,7 @@ export function suspendCommentReplyPaginationForNativeCollapse(
   state.allRepliesExpanded = false
   state.frozenTreeIndentStep = undefined
   state.expandAllLayoutKey = undefined
+  state.mergedFold = undefined
   if (captureCollapsedList && Array.isArray(renderer.list))
     state.collapsedList = renderer.list.slice()
   invalidateCommentReplyPaginationLoading(renderer)
@@ -343,19 +554,333 @@ export function suspendCommentReplyPaginationForNativeCollapse(
 
 function getCommentReplyPaginationState(renderer: any): CommentReplyPaginationState {
   const identity = getCommentReplyPaginationIdentity(renderer)
+  const userScope = getCommentReplyUserScope(renderer)
+  const currentScope = `${identity}|${userScope}`
   const existing = commentReplyPaginationStates.get(renderer)
-  if (existing && existing.identity === identity)
+  if (existing && existing.identity === identity && existing.userScope === userScope)
     return existing
-  if (existing)
+  if (existing) {
+    // 确保记录旧数据归属，防止清空状态后紧接着的缓存写入把旧数据写进新账号缓存。
+    if (!commentReplyRendererDataScopes.has(renderer)) {
+      commentReplyRendererDataScopes.set(renderer, `${existing.identity}|${existing.userScope}`)
+    }
     clearCommentReplyPaginationState(renderer, false)
+  }
+  else if (!commentReplyRendererDataScopes.has(renderer)) {
+    commentReplyRendererDataScopes.set(renderer, currentScope)
+  }
   const state: CommentReplyPaginationState = {
     identity,
+    userScope,
     pages: new Map(),
     currentPage: Number(renderer.currentPage) || 1,
     allRepliesExpanded: false,
   }
   commentReplyPaginationStates.set(renderer, state)
   return state
+}
+
+function mergeCommentReplyPaginationPageFolds(
+  state: CommentReplyPaginationState,
+  hasUser: boolean,
+  excludePage?: number,
+): any | null {
+  if (!hasUser || !state.pageFolds?.size)
+    return null
+  let mergedFold: any = null
+  for (const [pageNumber, pageFold] of [...state.pageFolds.entries()].sort(([a], [b]) => a - b)) {
+    if (excludePage !== undefined && pageNumber === excludePage)
+      continue
+    mergedFold = resolveMergedCommentReplyFold(mergedFold, pageFold, {
+      hasUser,
+      pageJump: false,
+    })
+  }
+  return mergedFold
+}
+
+function getCommentReplyRequestQueue(renderer: any): CommentReplyRequestQueue {
+  let queue = commentReplyRequestQueues.get(renderer)
+  if (!queue) {
+    queue = { epoch: 0, tail: null, pendingCount: 0 }
+    commentReplyRequestQueues.set(renderer, queue)
+  }
+  return queue
+}
+
+function hasActiveCommentReplyRequest(renderer: any): boolean {
+  return (commentReplyRequestQueues.get(renderer)?.pendingCount ?? 0) > 0
+}
+
+/**
+ * 对同一 renderer 的原生列表请求做按实例串行化：
+ * - 无前序在途请求时同步启动，零额外微任务开销，保持原站行为；
+ * - 有前序在途请求时严格排队等待其完成并清理后再执行，消除同微任务交错与共享 list/fold 覆写；
+ * - 任何同步抛出或异步拒绝均不会阻塞队列后续请求，且不阻塞其他 renderer 实例。
+ */
+function enqueueSerializedCommentReplyRequest<T>(
+  queue: CommentReplyRequestQueue,
+  run: () => T | Promise<T>,
+): T | Promise<T> {
+  const prevTail = queue.tail
+  queue.pendingCount += 1
+  let released = false
+  const release = () => {
+    if (released)
+      return
+    released = true
+    queue.pendingCount = Math.max(0, queue.pendingCount - 1)
+    if (queue.pendingCount === 0)
+      queue.tail = null
+  }
+  const invoke = (): T | Promise<T> => {
+    let result: T | Promise<T>
+    try {
+      result = run()
+    }
+    catch (error) {
+      release()
+      throw error
+    }
+    if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+      return Promise.resolve(result).then(
+        (value) => {
+          release()
+          return value
+        },
+        (error) => {
+          release()
+          throw error
+        },
+      )
+    }
+    release()
+    return result
+  }
+
+  if (!prevTail) {
+    const result = invoke()
+    if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+      const tail = Promise.resolve(result).then(
+        () => undefined,
+        () => undefined,
+      )
+      queue.tail = tail
+      void tail.finally(() => {
+        if (queue.tail === tail && queue.pendingCount === 0)
+          queue.tail = null
+      })
+    }
+    return result
+  }
+
+  const queued = prevTail.then(() => invoke())
+  const tail = queued.then(
+    () => undefined,
+    () => undefined,
+  )
+  queue.tail = tail
+  void tail.finally(() => {
+    if (queue.tail === tail && queue.pendingCount === 0)
+      queue.tail = null
+  })
+  return queued
+}
+
+function hasCommentReplyListChanged(
+  currentList: unknown,
+  listBeforeCall: unknown,
+  listBeforeSnapshot: unknown[] | null,
+): boolean {
+  if (currentList !== listBeforeCall)
+    return true
+  if (!Array.isArray(currentList) || listBeforeSnapshot === null)
+    return false
+  if (currentList.length !== listBeforeSnapshot.length)
+    return true
+  return currentList.some(
+    (reply: any, idx: number) => (getReplyRpid(reply) ?? reply) !== listBeforeSnapshot[idx],
+  )
+}
+
+function restoreCommentReplyViewMoreRetryIfNeeded(renderer: any) {
+  if (
+    renderer.showPagination !== true
+    && renderer.showViewMore === false
+    && (renderer.count === undefined
+      || (Array.isArray(renderer.list) && Number(renderer.count) > renderer.list.length))
+  ) {
+    renderer.showViewMore = true
+  }
+}
+
+function restoreConfirmedCommentReplySnapshot(
+  renderer: any,
+  liveScope: string,
+  confirmed: CommentReplyConfirmedSnapshot,
+) {
+  renderer.currentPage = confirmed.page
+  renderer.list = confirmed.list
+  if ('fold' in renderer) {
+    const restoredFold = renderer.user
+      ? confirmed.fold
+      && typeof confirmed.fold === 'object'
+      && commentReplySettledInFlightFolds.has(confirmed.fold)
+        ? sanitizeCommentReplyFoldForCache(confirmed.fold)
+        : confirmed.fold
+      : null
+    renderer.fold = restoredFold
+  }
+  const liveState = commentReplyPaginationStates.get(renderer)
+  if (liveState && `${liveState.identity}|${liveState.userScope}` === liveScope) {
+    liveState.mergedList = confirmed.list
+    if ('fold' in renderer)
+      liveState.mergedFold = renderer.fold
+  }
+  renderer.requestUpdate?.()
+}
+
+/** 当前身份的正常请求失败（原站吞错未改写 list）时恢复：有快照回滚快照，无快照保留原生预览并恢复重试入口。 */
+function restoreAfterFailedCommentReplyRequest(renderer: any) {
+  const liveScope = getCommentReplyDataScope(renderer)
+  const confirmed = commentReplyConfirmedSnapshots.get(renderer)
+  if (confirmed && confirmed.scope === liveScope) {
+    restoreConfirmedCommentReplySnapshot(renderer, liveScope, confirmed)
+    return
+  }
+  const ownerScope = commentReplyRendererDataScopes.get(renderer)
+  if (ownerScope && ownerScope !== liveScope && ownerScope !== '__unconfirmed__') {
+    // 切换身份后的首次请求失败，上一身份的列表不能作为当前预览。
+    renderer.list = []
+    if ('fold' in renderer)
+      renderer.fold = null
+  }
+  // 首次展开失败：保留请求前可信的原生预览，不清空 renderer.list，并恢复「点击查看」重试入口，
+  // 同时标记未确认以禁止将预览列表登记为完整单页缓存。
+  commentReplyRendererDataScopes.set(renderer, '__unconfirmed__')
+  const liveState = commentReplyPaginationStates.get(renderer)
+  if (liveState && `${liveState.identity}|${liveState.userScope}` === liveScope) {
+    liveState.mergedList = undefined
+    liveState.mergedFold = undefined
+  }
+  restoreCommentReplyViewMoreRetryIfNeeded(renderer)
+  renderer.requestUpdate?.()
+}
+
+/** 已失效请求（收起、跨身份或已被新请求取代）完成后，撤销其对共享 list/fold 的改写。 */
+function restoreAfterStaleCommentReplyRequest(renderer: any, queue: CommentReplyRequestQueue) {
+  const liveScope = getCommentReplyDataScope(renderer)
+  if (queue.revertedSnapshot && queue.revertedSnapshot.scope === liveScope) {
+    renderer.list = queue.revertedSnapshot.list.slice()
+    if ('fold' in renderer)
+      renderer.fold = null
+    renderer.requestUpdate?.()
+    return
+  }
+  const confirmed = commentReplyConfirmedSnapshots.get(renderer)
+  if (confirmed && confirmed.scope === liveScope) {
+    restoreConfirmedCommentReplySnapshot(renderer, liveScope, confirmed)
+    return
+  }
+  // 跨身份过期请求且新身份尚无确认快照：清空旧请求写入的 list 与 fold 并标为未确认，阻止污染新缓存。
+  renderer.list = []
+  if ('fold' in renderer)
+    renderer.fold = null
+  commentReplyRendererDataScopes.set(renderer, '__unconfirmed__')
+  const liveState = commentReplyPaginationStates.get(renderer)
+  if (liveState && `${liveState.identity}|${liveState.userScope}` === liveScope) {
+    liveState.mergedList = undefined
+    liveState.mergedFold = undefined
+  }
+  renderer.requestUpdate?.()
+}
+
+function onCommentReplyFoldWrite(renderer: any, _previousFold: any, nextFold: any) {
+  const state = commentReplyPaginationStates.get(renderer)
+  const pending = state?.pending
+  if (!pending) {
+    // 无在途分页请求时，仅同步已加载态（`nextFold.loaded`）的用户交互/折叠成功结果，
+    // 避免失效的迟到 getList 写入同 paginationStr 的未加载初始对象覆盖 state.mergedFold。
+    if (nextFold && !nextFold.loading && nextFold.loaded) {
+      if (state) {
+        if (
+          state.mergedFold
+          && nextFold.paginationStr
+          && state.mergedFold.paginationStr === nextFold.paginationStr
+        ) {
+          state.mergedFold = nextFold
+        }
+        state.pageFolds?.forEach((pageFold, pageNumber) => {
+          if (
+            pageFold
+            && nextFold.paginationStr
+            && pageFold.paginationStr === nextFold.paginationStr
+          ) {
+            state.pageFolds?.set(pageNumber, nextFold)
+          }
+        })
+      }
+      const confirmed = commentReplyConfirmedSnapshots.get(renderer)
+      if (
+        confirmed
+        && confirmed.scope === getCommentReplyDataScope(renderer)
+        && confirmed.fold
+        && nextFold.paginationStr
+        && confirmed.fold.paginationStr === nextFold.paginationStr
+      ) {
+        confirmed.fold = nextFold
+      }
+    }
+    return
+  }
+  pending.beforeFold = resolvePendingCommentReplyFoldTransition(pending.beforeFold, nextFold, {
+    beforeFoldStillActive: Boolean(
+      pending.beforeFold
+      && typeof pending.beforeFold === 'object'
+      && commentReplyActiveInFlightFolds.has(pending.beforeFold),
+    ),
+  })
+}
+
+function ensureCommentReplyFoldObserver(renderer: any) {
+  if (!renderer || typeof renderer !== 'object' || commentReplyFoldHooked.has(renderer))
+    return
+  const ownDescriptor = Object.getOwnPropertyDescriptor(renderer, 'fold')
+  if (!ownDescriptor || !ownDescriptor.configurable)
+    return
+  if ('value' in ownDescriptor) {
+    let currentValue = ownDescriptor.value
+    Object.defineProperty(renderer, 'fold', {
+      configurable: true,
+      enumerable: ownDescriptor.enumerable ?? true,
+      get() {
+        return currentValue
+      },
+      set(value: any) {
+        const previousFold = currentValue
+        currentValue = value
+        onCommentReplyFoldWrite(renderer, previousFold, value)
+      },
+    })
+    commentReplyFoldHooked.add(renderer)
+  }
+  else if (typeof ownDescriptor.set === 'function') {
+    Object.defineProperty(renderer, 'fold', {
+      configurable: true,
+      enumerable: ownDescriptor.enumerable ?? true,
+      get() {
+        return ownDescriptor.get ? Reflect.apply(ownDescriptor.get, renderer, []) : undefined
+      },
+      set(value: any) {
+        const previousFold = ownDescriptor.get
+          ? Reflect.apply(ownDescriptor.get, renderer, [])
+          : undefined
+        Reflect.apply(ownDescriptor.set!, renderer, [value])
+        onCommentReplyFoldWrite(renderer, previousFold, value)
+      },
+    })
+    commentReplyFoldHooked.add(renderer)
+  }
 }
 
 function mergeCommentReplyPaginationPages(state: CommentReplyPaginationState): any[] {
@@ -486,8 +1011,30 @@ export function syncRenderedCommentReplyInteraction(actionRenderer: any) {
 
   const previousList = repliesRenderer.list
   const nextList = applyCommentReplyInteractionToList(previousList, rpid, interaction)
-  if (nextList !== previousList)
+  const currentScope = getCommentReplyDataScope(repliesRenderer)
+  const queue = commentReplyRequestQueues.get(repliesRenderer)
+  if (nextList !== previousList) {
     repliesRenderer.list = nextList
+    if (queue?.activeListBaseline && queue.activeListBaseline.scope === currentScope) {
+      // 仅当原站尚未改写 list（仍为上次基准）时推进基准，避免将扩展自身点赞回写误判为原站成功。
+      if (queue.activeListBaseline.list === previousList)
+        queue.activeListBaseline.list = nextList
+      ;(queue.activeListBaseline.interactions ??= new Map()).set(rpid, interaction)
+    }
+  }
+  if (queue?.revertedSnapshot && queue.revertedSnapshot.scope === currentScope) {
+    queue.revertedSnapshot.list
+      = applyCommentReplyInteractionToList(queue.revertedSnapshot.list, rpid, interaction)
+        ?? queue.revertedSnapshot.list
+  }
+  const confirmed = commentReplyConfirmedSnapshots.get(repliesRenderer)
+  if (confirmed && confirmed.scope === currentScope) {
+    confirmed.list
+      = confirmed.list === previousList && Array.isArray(nextList)
+        ? nextList
+        : (applyCommentReplyInteractionToList(confirmed.list, rpid, interaction)
+          ?? confirmed.list)
+  }
 
   getCommentReplyPageCache(repliesRenderer)?.updateReplies(
     page => applyCommentReplyInteractionToList(page, rpid, interaction) ?? page,
@@ -661,7 +1208,14 @@ function expandAllCommentReplies(renderer: any): Promise<void> {
   if (state.expandAllLoading)
     return state.expandAllLoading
 
+  const scope = `${state.identity}|${state.userScope}`
+  const isCurrentBatch = () => commentReplyPaginationStates.get(renderer) === state
+    && getCommentReplyDataScope(renderer) === scope
+    && !state.suppressInvalidatedResultRestore
+
   getCommentReplyPageCache(renderer)?.stop()
+  // 组件临时断开后可能原样挂回，主动批量加载重新开始会话。
+  state.suppressInvalidatedResultRestore = false
   state.allRepliesExpanded = false
   state.frozenTreeIndentStep = undefined
   state.expandAllLayoutKey = undefined
@@ -688,7 +1242,7 @@ function expandAllCommentReplies(renderer: any): Promise<void> {
     while (
       isCommentReplyLoadMoreEnabled()
       && renderer.showPagination === true
-      && commentReplyPaginationStates.get(renderer) === state
+      && isCurrentBatch()
       && !isCommentReplyPaginationComplete(renderer)
       && loadedPages < COMMENT_REPLY_BATCH_PAGE_LIMIT
     ) {
@@ -712,17 +1266,29 @@ function expandAllCommentReplies(renderer: any): Promise<void> {
         break
     }
 
+    // 末页请求返回时账号或楼层可能已经切换，合并列表之前就要检查归属。
+    if (!isCurrentBatch())
+      return
     state.allRepliesExpanded = Boolean(
       renderer.showPagination === true
       && isCommentReplyPaginationComplete(renderer),
     )
     // 每批完成后合并已加载页；跳页后也能重新显示之前加载的回复。
-    if (renderer.showPagination === true && commentReplyPaginationStates.get(renderer) === state) {
+    if (renderer.showPagination === true && state.pages.size > 0) {
       state.mergedList = restoreCommentReplyInteractionState(state, mergeCommentReplyPaginationPages(state))
       renderer.list = state.mergedList
+      commentReplyConfirmedSnapshots.set(renderer, {
+        scope,
+        page: Number(renderer.currentPage) || state.currentPage,
+        list: state.mergedList,
+        fold: 'fold' in renderer ? (renderer.user ? renderer.fold : null) : null,
+      })
       scheduleCommentReplyPaginationTreeUpdate(renderer)
     }
-  })()
+  })().catch((error) => {
+    if (isCurrentBatch())
+      throw error
+  })
 
   state.expandAllLoading = operation
   operation.finally(() => {
@@ -1007,13 +1573,98 @@ export function patchCommentReplyPaginationPrototype(classConstructor: any) {
       writable: true,
       value(this: any, ...args: any[]) {
         getCommentReplyPageCache(this)?.stop()
+        const queue = getCommentReplyRequestQueue(this)
+        const requestScope = getCommentReplyDataScope(this)
+        const targetPage = Number(this.currentPage) || 1
+        if ('fold' in this)
+          ensureCommentReplyFoldObserver(this)
         if (!isCommentReplyLoadMoreEnabled()) {
-          clearCommentReplyPaginationState(this, true)
-          return Reflect.apply(originalGetList, this, args)
+          const ownerScopeAtCall = commentReplyRendererDataScopes.get(this)
+          const isScopeStaleAtCall = Boolean(
+            ownerScopeAtCall && ownerScopeAtCall !== requestScope,
+          )
+          clearCommentReplyPaginationState(this, !isScopeStaleAtCall)
+          const requestEpoch = (queue.epoch += 1)
+          queue.revertedSnapshot = undefined
+          return enqueueSerializedCommentReplyRequest(queue, () => {
+            if (queue.epoch !== requestEpoch || getCommentReplyDataScope(this) !== requestScope) {
+              return undefined
+            }
+            this.currentPage = targetPage
+            const ownerScope = commentReplyRendererDataScopes.get(this)
+            if (ownerScope && ownerScope !== requestScope && 'fold' in this)
+              this.fold = null
+            const listBaseline: CommentReplyActiveListBaseline = {
+              scope: requestScope,
+              list: this.list,
+            }
+            const listBeforeSnapshot = Array.isArray(listBaseline.list)
+              ? listBaseline.list.map((reply: any) => getReplyRpid(reply) ?? reply)
+              : null
+            queue.activeListBaseline = listBaseline
+            const clearActiveListBaseline = () => {
+              if (queue.activeListBaseline === listBaseline)
+                queue.activeListBaseline = undefined
+            }
+            const finalizePaginationModeGetList = () => {
+              clearActiveListBaseline()
+              const isLatest
+                = queue.epoch === requestEpoch && getCommentReplyDataScope(this) === requestScope
+              if (!isLatest) {
+                restoreAfterStaleCommentReplyRequest(this, queue)
+                return
+              }
+              if (!hasCommentReplyListChanged(this.list, listBaseline.list, listBeforeSnapshot)) {
+                restoreAfterFailedCommentReplyRequest(this)
+                return
+              }
+              if (listBaseline.interactions?.size && Array.isArray(this.list)) {
+                let updatedList = this.list
+                listBaseline.interactions.forEach((interaction, rpid) => {
+                  updatedList
+                    = applyCommentReplyInteractionToList(updatedList, rpid, interaction)
+                      ?? updatedList
+                })
+                this.list = updatedList
+              }
+              this.currentPage = targetPage
+              commentReplyRendererDataScopes.set(this, requestScope)
+              commentReplyConfirmedSnapshots.set(this, {
+                scope: requestScope,
+                page: targetPage,
+                list: this.list,
+                fold: 'fold' in this ? (this.user ? this.fold : null) : null,
+              })
+            }
+            let res: any
+            try {
+              res = Reflect.apply(originalGetList, this, args)
+            }
+            catch (error) {
+              clearActiveListBaseline()
+              throw error
+            }
+            if (res && typeof (res as PromiseLike<unknown>).then === 'function') {
+              return Promise.resolve(res).then(
+                (val) => {
+                  finalizePaginationModeGetList()
+                  return val
+                },
+                (error) => {
+                  clearActiveListBaseline()
+                  throw error
+                },
+              )
+            }
+            finalizePaginationModeGetList()
+            return res
+          })
         }
         const state = getCommentReplyPaginationState(this)
         if (state.loading)
           return state.loading
+        const requestEpoch = (queue.epoch += 1)
+        queue.revertedSnapshot = undefined
         const pageJump = state.pageJump
         state.pageJump = undefined
         // 重新展开后进入了新的加载会话，不再受上次原生收起限制。
@@ -1024,138 +1675,326 @@ export function patchCommentReplyPaginationPrototype(classConstructor: any) {
           state.frozenTreeIndentStep = undefined
           state.expandAllLayoutKey = undefined
         }
-        const invisibleIds = getCommentReplyInvisibleIds(this)
-        if (invisibleIds.size) {
-          state.pages.forEach((page, pageNumber) => {
-            state.pages.set(pageNumber, page.filter((reply: any) => !invisibleIds.has(getReplyRpid(reply) ?? '')))
-          })
-          if (state.mergedList) {
-            state.mergedList = state.mergedList
-              .filter((reply: any) => !invisibleIds.has(getReplyRpid(reply) ?? ''))
-          }
-        }
-        // 原生组件可能替换 list，也可能原地改写。请求前先保存独立的
-        // 累计列表快照，后续始终以它为基础追加新页。
-        const currentList = Array.isArray(this.list)
-          ? this.list.filter((reply: any) => !invisibleIds.has(getReplyRpid(reply) ?? ''))
-          : []
-        const renderedList = getRenderedCommentReplyData(this)
-          .filter((reply: any) => !invisibleIds.has(getReplyRpid(reply) ?? ''))
-        // 回复组件会先更新本地点赞/发表评论结果，但 renderer.list 与分页
-        // 缓存不一定同步。保留原顺序，同时让当前 list 和实际 DOM 数据
-        // 覆盖旧缓存，避免下一页返回的旧数据把交互状态回滚。
-        captureCommentReplyInteractionState(state, renderedList)
-        const beforeList = restoreCommentReplyInteractionState(
-          state,
-          mergeCommentReplyListsPreferringLatest(
-            state.mergedList ?? [],
-            currentList,
-            renderedList,
-          ),
-        )
-        state.mergedList = beforeList
+        const layoutReservation = reserveCommentReplyLayoutHeight(this)
         const pending = {
-          page: Number(this.currentPage) || 1,
-          beforeList,
-          layoutReservation: reserveCommentReplyLayoutHeight(this),
-        }
-        const restoreFailedPageJump = () => {
-          if (!pageJump || state.pending !== pending)
-            return
-          this.currentPage = pageJump.previousPage
-          this.list = beforeList
-          state.mergedList = beforeList
-          state.allRepliesExpanded = pageJump.allRepliesExpanded
-          this.requestUpdate?.()
+          page: targetPage,
+          beforeList: [] as any[],
+          beforeFold: undefined as any,
+          layoutReservation,
         }
         state.pending = pending
-        let result: any
-        try {
-          result = Reflect.apply(originalGetList, this, args)
-        }
-        catch (error) {
-          restoreFailedPageJump()
-          if (state.pending === pending) {
-            releaseCommentReplyLayoutReservation(pending.layoutReservation)
-            state.pending = undefined
-            state.loading = undefined
-          }
-          throw error
-        }
-        const promise = Promise.resolve(result).then((value) => {
-          if (state.pending === pending) {
-            state.pending = undefined
-            state.loading = undefined
-            if (isCommentReplyLoadMoreEnabled()
-              && state.identity === getCommentReplyPaginationIdentity(this)
-              && Array.isArray(this.list)) {
-              const latestInvisibleIds = getCommentReplyInvisibleIds(this)
-              const retainedBeforeList = (pageJump ? [] : pending.beforeList)
-                .filter((reply: any) => !latestInvisibleIds.has(getReplyRpid(reply) ?? ''))
-              const loadedList = restoreCommentReplyInteractionState(
-                state,
-                this.list.filter((reply: any) => !latestInvisibleIds.has(getReplyRpid(reply) ?? '')),
-              )
-              const page = getNewCommentReplyPage(retainedBeforeList, loadedList)
-              if (pageJump) {
-                preserveAdjacentCommentReplyPages(this, state, getCommentReplyPageCache(this), pending.page, latestInvisibleIds)
-                state.pages.clear()
+        const promise = Promise.resolve(
+          enqueueSerializedCommentReplyRequest(queue, () => {
+            // 排队期间已被更新请求、原生收起或身份切换作废：直接放弃，不触发原站请求。
+            if (
+              state.pending !== pending
+              || queue.epoch !== requestEpoch
+              || getCommentReplyDataScope(this) !== requestScope
+              || commentReplyPaginationStates.get(this) !== state
+            ) {
+              releaseCommentReplyLayoutReservation(layoutReservation)
+              if (state.pending === pending) {
+                state.pending = undefined
+                state.loading = undefined
               }
-              state.pages.forEach((cachedPage, pageNumber) => {
+              return undefined
+            }
+            this.currentPage = targetPage
+            const ownerScope = commentReplyRendererDataScopes.get(this)
+            const isScopeStale = Boolean(ownerScope && ownerScope !== requestScope)
+            const invisibleIds = getCommentReplyInvisibleIds(this)
+            if (invisibleIds.size) {
+              state.pages.forEach((page, pageNumber) => {
                 state.pages.set(
                   pageNumber,
-                  cachedPage.filter((reply: any) => !latestInvisibleIds.has(getReplyRpid(reply) ?? '')),
+                  page.filter((reply: any) => !invisibleIds.has(getReplyRpid(reply) ?? '')),
                 )
               })
-              // pages 始终保存原生完整单页，供切回「分页」模式时恢复。
-              state.pages.set(pending.page, loadedList)
-              state.pages.forEach((cachedPage, pageNumber) => {
-                state.pages.set(
-                  pageNumber,
-                  restoreCommentReplyInteractionState(state, cachedPage),
+              if (state.mergedList) {
+                state.mergedList = state.mergedList.filter(
+                  (reply: any) => !invisibleIds.has(getReplyRpid(reply) ?? ''),
                 )
-              })
-              state.currentPage = pending.page
-              const merged = mergeCommentReplyLists(retainedBeforeList, page)
-              state.allRepliesExpanded = !pageJump && isCommentReplyPaginationComplete(this)
-                && merged.length === mergeCommentReplyPaginationPages(state).length
-              state.mergedList = merged
-              this.list = merged
-              scheduleCommentReplyPaginationTreeUpdate(this, pending.layoutReservation)
+              }
             }
-            else {
-              releaseCommentReplyLayoutReservation(pending.layoutReservation)
-            }
-          }
-          else if (
-            commentReplyPaginationStates.get(this) === state
-            && state.identity === getCommentReplyPaginationIdentity(this)
-          ) {
-            if (state.suppressInvalidatedResultRestore && state.collapsedList) {
-              // 原生收起后迟到的请求会先将 list 改成单页，立即恢复收起态缓存。
-              this.list = state.collapsedList
+            // 原生组件可能替换 list，也可能原地改写。请求前先保存独立的
+            // 累计列表快照，后续始终以它为基础追加新页；若身份或账号已切换，
+            // 禁止携带旧身份的展示列表与折叠态进入新会话。
+            const currentList
+              = !isScopeStale && Array.isArray(this.list)
+                ? this.list.filter((reply: any) => !invisibleIds.has(getReplyRpid(reply) ?? ''))
+                : []
+            const renderedList = !isScopeStale
+              ? getRenderedCommentReplyData(this).filter(
+                  (reply: any) => !invisibleIds.has(getReplyRpid(reply) ?? ''),
+                )
+              : []
+            // 回复组件会先更新本地点赞/发表评论结果，但 renderer.list 与分页
+            // 缓存不一定同步。保留原顺序，同时让当前 list 和实际 DOM 数据
+            // 覆盖旧缓存，避免下一页返回的旧数据把交互状态回滚。
+            captureCommentReplyInteractionState(state, renderedList)
+            const beforeList = isScopeStale
+              ? []
+              : restoreCommentReplyInteractionState(
+                  state,
+                  mergeCommentReplyListsPreferringLatest(
+                    state.mergedList ?? [],
+                    currentList,
+                    renderedList,
+                  ),
+                )
+            const previousMergedList = state.mergedList
+            state.mergedList = beforeList
+            const hasFoldProperty = 'fold' in this
+            if (isScopeStale && hasFoldProperty)
+              this.fold = null
+            // 重建收起前保留的累计折叠状态时排除本次正在重新请求的页，
+            // 避免同页服务端已取消折叠时把该页旧折叠内容重新拼回来。
+            const retainedPageFold
+              = !pageJump && !isScopeStale && hasFoldProperty
+                ? mergeCommentReplyPaginationPageFolds(state, Boolean(this.user), targetPage)
+                : null
+            const beforeFold = hasFoldProperty
+              ? isScopeStale
+                ? null
+                : (this.fold ?? retainedPageFold)
+              : undefined
+            pending.beforeList = beforeList
+            pending.beforeFold = beforeFold
+            const restoreFailedPageJump = () => {
+              if (
+                !pageJump || state.pending !== pending
+                || queue.epoch !== requestEpoch || getCommentReplyDataScope(this) !== requestScope
+              ) {
+                return
+              }
+              this.currentPage = pageJump.previousPage
+              this.list = restoreCommentReplyInteractionState(
+                state,
+                previousMergedList ?? pending.beforeList,
+              )
+              if (hasFoldProperty) {
+                const restoredFold = this.user
+                  ? pending.beforeFold
+                  && typeof pending.beforeFold === 'object'
+                  && commentReplySettledInFlightFolds.has(pending.beforeFold)
+                    ? sanitizeCommentReplyFoldForCache(pending.beforeFold)
+                    : pending.beforeFold
+                  : null
+                this.fold = restoredFold
+                state.mergedFold = restoredFold
+              }
+              state.mergedList = this.list
+              state.allRepliesExpanded = pageJump.allRepliesExpanded
+              const confirmed = commentReplyConfirmedSnapshots.get(this)
+              if (
+                confirmed
+                && confirmed.scope === requestScope
+                && confirmed.page === pageJump.previousPage
+              ) {
+                confirmed.list = this.list
+              }
               this.requestUpdate?.()
             }
-            else if (
-              !state.pending
-              && !state.loading
-              && state.mergedList
-            ) {
-              // 树分支折叠后的迟到请求恢复折叠前累计列表。
-              this.list = state.mergedList
-              scheduleCommentReplyPaginationTreeUpdate(this)
+            const listBaseline: CommentReplyActiveListBaseline = {
+              scope: requestScope,
+              list: this.list,
             }
-          }
-          return value
-        }, (error) => {
-          restoreFailedPageJump()
-          if (state.pending === pending) {
-            releaseCommentReplyLayoutReservation(pending.layoutReservation)
-            state.pending = undefined
-            state.loading = undefined
-          }
-          throw error
-        })
+            const listBeforeSnapshot = Array.isArray(listBaseline.list)
+              ? listBaseline.list.map((reply: any) => getReplyRpid(reply) ?? reply)
+              : null
+            queue.activeListBaseline = listBaseline
+            const clearActiveListBaseline = () => {
+              if (queue.activeListBaseline === listBaseline)
+                queue.activeListBaseline = undefined
+            }
+            let result: any
+            try {
+              result = Reflect.apply(originalGetList, this, args)
+            }
+            catch (error) {
+              clearActiveListBaseline()
+              restoreFailedPageJump()
+              if (state.pending === pending) {
+                releaseCommentReplyLayoutReservation(layoutReservation)
+                state.pending = undefined
+                state.loading = undefined
+              }
+              throw error
+            }
+            return Promise.resolve(result).then(
+              (value) => {
+                clearActiveListBaseline()
+                const isLatestRequest
+                  = queue.epoch === requestEpoch && getCommentReplyDataScope(this) === requestScope
+                if (state.pending === pending) {
+                  if (!isLatestRequest) {
+                    releaseCommentReplyLayoutReservation(layoutReservation)
+                    state.pending = undefined
+                    state.loading = undefined
+                    restoreAfterStaleCommentReplyRequest(this, queue)
+                    return value
+                  }
+                  if (
+                    !hasCommentReplyListChanged(this.list, listBaseline.list, listBeforeSnapshot)
+                  ) {
+                    // 原站 getList 在网络或业务错误时会内部吞错并直接 resolve，不修改 list；
+                    // 区分跳页失败与普通/首次展开失败：首次展开保留可信预览并恢复重试入口。
+                    if (pageJump) {
+                      restoreFailedPageJump()
+                    }
+                    else {
+                      restoreAfterFailedCommentReplyRequest(this)
+                    }
+                    releaseCommentReplyLayoutReservation(layoutReservation)
+                    state.pending = undefined
+                    state.loading = undefined
+                    this.requestUpdate?.()
+                    return value
+                  }
+                  state.pending = undefined
+                  state.loading = undefined
+                  if (
+                    isCommentReplyLoadMoreEnabled()
+                    && state.identity === getCommentReplyPaginationIdentity(this)
+                    && state.userScope === getCommentReplyUserScope(this)
+                    && Array.isArray(this.list)
+                  ) {
+                    commentReplyRendererDataScopes.set(this, requestScope)
+                    const latestInvisibleIds = getCommentReplyInvisibleIds(this)
+                    const retainedBeforeList = (pageJump ? [] : pending.beforeList).filter(
+                      (reply: any) => !latestInvisibleIds.has(getReplyRpid(reply) ?? ''),
+                    )
+                    const loadedList = restoreCommentReplyInteractionState(
+                      state,
+                      this.list.filter(
+                        (reply: any) => !latestInvisibleIds.has(getReplyRpid(reply) ?? ''),
+                      ),
+                    )
+                    const loadedFold = hasFoldProperty ? this.fold : undefined
+                    const page = getNewCommentReplyPage(retainedBeforeList, loadedList)
+                    if (pageJump) {
+                      preserveAdjacentCommentReplyPages(
+                        this,
+                        state,
+                        getCommentReplyPageCache(this),
+                        pending.page,
+                        latestInvisibleIds,
+                      )
+                      state.pages.clear()
+                      state.pageFolds?.clear()
+                    }
+                    state.pages.forEach((cachedPage, pageNumber) => {
+                      state.pages.set(
+                        pageNumber,
+                        cachedPage.filter(
+                          (reply: any) => !latestInvisibleIds.has(getReplyRpid(reply) ?? ''),
+                        ),
+                      )
+                    })
+                    // pages 始终保存原生完整单页，供切回「分页」模式时恢复。
+                    state.pages.set(pending.page, loadedList)
+                    if (hasFoldProperty) {
+                      ;(state.pageFolds ??= new Map()).set(
+                        pending.page,
+                        this.user ? sanitizeCommentReplyFoldForCache(loadedFold) : null,
+                      )
+                    }
+                    state.pages.forEach((cachedPage, pageNumber) => {
+                      state.pages.set(
+                        pageNumber,
+                        restoreCommentReplyInteractionState(state, cachedPage),
+                      )
+                    })
+                    this.currentPage = pending.page
+                    state.currentPage = pending.page
+                    const merged = mergeCommentReplyLists(retainedBeforeList, page)
+                    state.allRepliesExpanded
+                      = !pageJump
+                        && isCommentReplyPaginationComplete(this)
+                        && merged.length === mergeCommentReplyPaginationPages(state).length
+                    state.mergedList = merged
+                    this.list = merged
+                    if (hasFoldProperty) {
+                      const effectiveBeforeFold
+                        = pending.beforeFold
+                          && typeof pending.beforeFold === 'object'
+                          && commentReplySettledInFlightFolds.has(pending.beforeFold)
+                          ? sanitizeCommentReplyFoldForCache(pending.beforeFold)
+                          : pending.beforeFold
+                      const mergedFold = resolveMergedCommentReplyFold(
+                        effectiveBeforeFold,
+                        loadedFold,
+                        {
+                          hasUser: Boolean(this.user),
+                          pageJump: Boolean(pageJump),
+                        },
+                      )
+                      state.mergedFold = mergedFold
+                      this.fold = mergedFold
+                    }
+                    commentReplyConfirmedSnapshots.set(this, {
+                      scope: requestScope,
+                      page: pending.page,
+                      list: merged,
+                      fold: hasFoldProperty ? this.fold : null,
+                    })
+                    scheduleCommentReplyPaginationTreeUpdate(this, layoutReservation)
+                  }
+                  else {
+                    releaseCommentReplyLayoutReservation(layoutReservation)
+                  }
+                }
+                else if (
+                  commentReplyPaginationStates.get(this) === state
+                  && state.identity === getCommentReplyPaginationIdentity(this)
+                  && state.userScope === getCommentReplyUserScope(this)
+                ) {
+                  if (state.suppressInvalidatedResultRestore && state.collapsedList) {
+                    // 原生收起后迟到的请求会先将 list/fold 改成展开单页，立即恢复收起态缓存。
+                    this.list = state.collapsedList
+                    if (hasFoldProperty)
+                      this.fold = null
+                    this.requestUpdate?.()
+                  }
+                  else if (!state.pending && !state.loading && state.mergedList) {
+                    // 树分支折叠后的迟到请求恢复折叠前有效会话的列表与折叠区，丢弃失效请求的折叠结果。
+                    this.list = state.mergedList
+                    if (hasFoldProperty) {
+                      const restoredFold = this.user
+                        ? state.mergedFold
+                        && typeof state.mergedFold === 'object'
+                        && commentReplySettledInFlightFolds.has(state.mergedFold)
+                          ? sanitizeCommentReplyFoldForCache(state.mergedFold)
+                          : (state.mergedFold ?? null)
+                        : null
+                      this.fold = restoredFold
+                    }
+                    scheduleCommentReplyPaginationTreeUpdate(this)
+                  }
+                  else if (!isLatestRequest) {
+                    restoreAfterStaleCommentReplyRequest(this, queue)
+                  }
+                }
+                else {
+                  // 旧账号/旧楼层请求在身份切换后迟到完成，立即恢复新会话已确认快照或清空脏写。
+                  releaseCommentReplyLayoutReservation(layoutReservation)
+                  restoreAfterStaleCommentReplyRequest(this, queue)
+                }
+                return value
+              },
+              (error) => {
+                clearActiveListBaseline()
+                restoreFailedPageJump()
+                if (state.pending === pending) {
+                  releaseCommentReplyLayoutReservation(layoutReservation)
+                  state.pending = undefined
+                  state.loading = undefined
+                }
+                throw error
+              },
+            )
+          }),
+        )
         state.loading = promise
         this.requestUpdate?.()
         return promise
@@ -1179,19 +2018,29 @@ export function patchCommentReplyPaginationPrototype(classConstructor: any) {
             showErrorToast('展开全部回复失败，请稍后重试')
           })
         }
+        const currentScope = getCommentReplyDataScope(this)
+        const ownerScope = commentReplyRendererDataScopes.get(this)
+        const isScopeCurrent = ownerScope === currentScope
         const state = getCommentReplyPaginationState(this)
         if (state.loading)
           return state.loading
         const currentPage = Number(this.currentPage) || 1
-        if (!state.pages.has(currentPage)
+        if (
+          isScopeCurrent
+          && !state.pages.has(currentPage)
           && Array.isArray(this.list)
-          && this.list !== state.mergedList) {
+          && this.list !== state.mergedList
+        ) {
           state.pages.set(currentPage, this.list.slice())
           state.currentPage = currentPage
         }
-        // 有些原生版本会忽略相同页码；累计多页后仍应允许只查看当前页。
-        if (state.pageJump && pageItem?.idx === currentPage - 1)
+        // 有些原生版本会忽略相同页码；跳页、展开全部补齐缺失页或身份切换后当前页未加载时直接发起 getList。
+        if (
+          pageItem?.idx === currentPage - 1
+          && (state.pageJump || !state.pages.has(currentPage) || !isScopeCurrent)
+        ) {
           return this.getList()
+        }
         return Reflect.apply(originalChangePage, this, args)
       },
     })
@@ -1244,11 +2093,19 @@ export function patchCommentReplyPaginationPrototype(classConstructor: any) {
       configurable: true,
       writable: true,
       value(this: any, ...args: any[]) {
+        const queue = getCommentReplyRequestQueue(this)
+        queue.epoch += 1
         const cleanup = (captureCollapsedList: boolean) => {
           try {
             // 原生收起只结束未完成请求；已加载页必须留给下次展开继续追加。
             suspendCommentReplyPaginationForNativeCollapse(this, captureCollapsedList)
             clearCommentReplyTreeState(this)
+            if (captureCollapsedList) {
+              queue.revertedSnapshot = {
+                scope: getCommentReplyDataScope(this),
+                list: Array.isArray(this.list) ? this.list.slice() : [],
+              }
+            }
           }
           catch (error) {
             console.warn(`[${SCRIPT_NAME}] Failed to reset reply pagination state.`, error)
@@ -1269,6 +2126,72 @@ export function patchCommentReplyPaginationPrototype(classConstructor: any) {
       },
     })
   }
+  const foldDescriptor = findCommentPropertyDescriptor(prototype, 'fold')
+  if (
+    foldDescriptor
+    && foldDescriptor.configurable !== false
+    && (typeof foldDescriptor.get === 'function' || typeof foldDescriptor.set === 'function')
+  ) {
+    Object.defineProperty(prototype, 'fold', {
+      configurable: true,
+      enumerable: foldDescriptor.enumerable ?? false,
+      get(this: any) {
+        return foldDescriptor.get ? Reflect.apply(foldDescriptor.get, this, []) : undefined
+      },
+      set(this: any, value: any) {
+        const previousFold = foldDescriptor.get
+          ? Reflect.apply(foldDescriptor.get, this, [])
+          : undefined
+        if (foldDescriptor.set)
+          Reflect.apply(foldDescriptor.set, this, [value])
+        onCommentReplyFoldWrite(this, previousFold, value)
+      },
+    })
+  }
+
+  const foldToggleDescriptor = findCommentPropertyDescriptor(prototype, 'handleFoldToggle')
+  const originalFoldToggle = foldToggleDescriptor?.value
+  if (typeof originalFoldToggle === 'function') {
+    Object.defineProperty(prototype, 'handleFoldToggle', {
+      configurable: true,
+      writable: true,
+      value(this: any, ...args: any[]) {
+        const foldBefore = 'fold' in this ? this.fold : undefined
+        const result = Reflect.apply(originalFoldToggle, this, args)
+        const foldAfterStart = 'fold' in this ? this.fold : undefined
+        if (
+          foldAfterStart
+          && foldAfterStart !== foldBefore
+          && foldAfterStart.loading === true
+          && result
+          && typeof (result as PromiseLike<unknown>).then === 'function'
+        ) {
+          const inFlight = foldAfterStart
+          commentReplyActiveInFlightFolds.add(inFlight)
+          return Promise.resolve(result).finally(() => {
+            commentReplyActiveInFlightFolds.delete(inFlight)
+            commentReplySettledInFlightFolds.add(inFlight)
+            const currentPending = commentReplyPaginationStates.get(this)?.pending
+            if (currentPending && currentPending.beforeFold === inFlight) {
+              const liveFold = 'fold' in this ? this.fold : undefined
+              currentPending.beforeFold
+                = liveFold
+                  && !liveFold.loading
+                  && liveFold.paginationStr
+                  && liveFold.paginationStr === inFlight.paginationStr
+                  ? liveFold
+                  : sanitizeCommentReplyFoldForCache(inFlight)
+            }
+            if ('fold' in this && this.fold === inFlight && this.fold?.loading) {
+              this.fold = sanitizeCommentReplyFoldForCache(inFlight)
+            }
+          })
+        }
+        return result
+      },
+    })
+  }
+
   Object.defineProperty(prototype, COMMENT_REPLY_PAGINATION_PATCHED, {
     configurable: true,
     value: true,

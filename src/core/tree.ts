@@ -2,6 +2,7 @@ import type { CommentReplyAvatarAnchor, CommentReplyTreeBranch } from '../shared
 import type { CommentReplyTreeCachedMeta, CommentReplyTreeNode, CommentReplyTreeState, CommentReplyTreeTailCollapse } from './constants'
 import { getCommentReplyTreeMode, isCommentReplyContainerEnabled, isCommentReplyLoadMoreEnabled } from '../settings'
 import {
+  findSingleRepeatBlockInsertionReference,
   formatCommentReplyGuideCoordinate,
   getCommentReplyBranchPath,
   getCommentReplyBranchToggleY,
@@ -288,7 +289,7 @@ function resolveCommentReplyTreeParentNode(
 function disconnectCommentReplyTreeResizeObserver(state: CommentReplyTreeState) {
   state.resizeObserver?.disconnect()
   state.resizeObserver = undefined
-  state.observedTargetsKey = undefined
+  state.observedTargets = undefined
   state.replyContainerMutationObserver?.disconnect()
   state.replyContainerMutationObserver = undefined
   state.replyContainerScrollAbort?.abort()
@@ -424,7 +425,7 @@ function observeCommentReplyTreeLayout(
 
   // 主评论图片和正文可能分别位于多层 shadow root；只观察外层 renderer
   // 在某些布局下无法捕获内部图片高度变化，导致回复坐标仍停留在旧位置。
-  const layoutTargetSelector = '#body, #main, #header, #content, #pictures, #footer, #user-avatar, bili-comment-pictures-renderer, bili-rich-text, img'
+  const layoutTargetSelector = '#body, #main, #header, #content, #pictures, #footer, #user-avatar, #fold, bili-comment-pictures-renderer, bili-rich-text, img'
   const collectNestedLayoutTargets = (root: ParentNode) => {
     root.querySelectorAll<HTMLElement>(layoutTargetSelector).forEach(addTarget)
     root.querySelectorAll<HTMLElement>('*').forEach((element) => {
@@ -437,12 +438,14 @@ function observeCommentReplyTreeLayout(
   else if (component instanceof HTMLElement && component.shadowRoot)
     collectNestedLayoutTargets(component.shadowRoot)
 
-  const targetList = [...targets]
-  const targetsKey = targetList.map(el => `${el.localName}#${el.id || ''}`).join('|')
+  const targetsUnchanged
+    = Boolean(state.resizeObserver)
+      && state.observedTargets?.size === targets.size
+      && Array.from(targets).every(target => state.observedTargets!.has(target))
 
-  if (state.observedTargetsKey !== targetsKey || !state.resizeObserver) {
+  if (!targetsUnchanged) {
     disconnectCommentReplyTreeResizeObserver(state)
-    state.observedTargetsKey = targetsKey
+    state.observedTargets = targets
     state.resizeObserver = new ResizeObserver(() => {
       if (!component?.isConnected) {
         disconnectCommentReplyTreeResizeObserver(state)
@@ -450,7 +453,7 @@ function observeCommentReplyTreeLayout(
       }
       scheduleCommentReplyTreeLayoutUpdate(component)
     })
-    targetList.forEach(target => state.resizeObserver?.observe(target))
+    targets.forEach(target => state.resizeObserver?.observe(target))
   }
 
   // 删除/屏蔽回复时，B 站有时直接从列表移除 renderer，不触发回复组件自身的
@@ -1323,32 +1326,29 @@ function moveCommentReplyRendererNodes(
   orderedRenderers: HTMLElement[],
 ): boolean {
   const groups: Node[][] = []
+  const litGroupStarts = new Set<Node>()
   for (const renderer of orderedRenderers) {
     if (renderer.parentNode !== replyContainer)
       return false
     const group = getCommentReplyRendererNodeGroup(renderer)
     if (!group)
       return false
+    if (isCommentReplyRenderer(renderer))
+      litGroupStarts.add(group[0])
     groups.push(group)
   }
-  if (groups.length < 2)
-    return false
 
-  // 以 DOM 中最后一个 repeat 项之后的节点为插入终点，它属于 repeat 的结束
-  // 边界；占位节点可能停在其前后，跳过它们以免落到 #expander-footer 之后。
-  const groupStarts = new Set(groups.map(group => group[0]))
-  let lastLitGroupEnd: Node | null = null
-  for (const node of Array.from(replyContainer.childNodes)) {
-    if (isLitRepeatItemMarker(node) && node.nextSibling instanceof HTMLElement
-      && isCommentReplyRenderer(node.nextSibling) && groupStarts.has(node)) {
-      lastLitGroupEnd = node.nextSibling.nextSibling
-    }
-  }
-  if (!lastLitGroupEnd)
+  // 仅当全部 Lit repeat 回复位于同一个连续 repeat 区块内时才同步 DOM 顺序；
+  // 存在 #fold 或 this.list + this.newItems 等多区块边界时退回纯 flex order，
+  // 避免把节点跨过 #fold 或 repeat 边界搬入另一区块破坏 Lit 渲染。
+  const insertion = findSingleRepeatBlockInsertionReference(
+    Array.from(replyContainer.childNodes),
+    groups,
+    litGroupStarts,
+  )
+  if (!insertion)
     return false
-  let reference: Node | null = lastLitGroupEnd.nextSibling
-  while (reference && groupStarts.has(reference))
-    reference = reference.nextSibling
+  let reference: Node | null = insertion.reference
 
   let moved = false
   for (let index = groups.length - 1; index >= 0; index--) {

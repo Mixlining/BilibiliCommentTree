@@ -107,7 +107,7 @@ export interface CommentReplyTreeState {
   enabled: boolean
   nextOriginalOrder: number
   originalOrderByRenderer: WeakMap<HTMLElement, number>
-  observedTargetsKey?: string
+  observedTargets?: Set<HTMLElement>
   resizeObserver?: ResizeObserver
   observedReplyContainer?: HTMLElement
   replyContainerMutationObserver?: MutationObserver
@@ -141,14 +141,18 @@ export interface CommentReplyTreeNode {
 
 export interface CommentReplyPaginationState {
   identity: string
+  userScope: string
   pages: Map<number, any[]>
+  pageFolds?: Map<number, any>
   currentPage: number
   mergedList?: any[]
+  mergedFold?: any
   collapsedList?: any[]
   suppressInvalidatedResultRestore?: boolean
   pending?: {
     page: number
     beforeList: any[]
+    beforeFold?: any
     layoutReservation?: CommentReplyLayoutReservation
   }
   loading?: Promise<any>
@@ -345,6 +349,7 @@ export const COMMENT_SHADOW_STYLE_PATCHES: Record<string, { id: string, css: str
       :host([${COMMENT_REPLY_EXPAND_ALL_LOADING_ATTRIBUTE}]) #expander-contents {
         position: relative;
         min-height: var(--bew-space-10, 40px);
+        isolation: isolate;
       }
 
       :host([${COMMENT_REPLY_EXPAND_ALL_LOADING_ATTRIBUTE}]) #expander-contents::before {
@@ -417,6 +422,24 @@ export const COMMENT_SHADOW_STYLE_PATCHES: Record<string, { id: string, css: str
         padding-inline-start: var(--bew-comment-reply-indent, 0px);
         width: 100%;
         order: var(--bew-comment-reply-order, 0);
+      }
+
+      /*
+       * B 站原生楼中楼折叠区 #fold 与加载指示器 #spinner 等非回复直系子块
+       * 不能以默认 order: 0 插在 order: 0 与 order: 1 的回复之间，否则树线会穿过它们。
+       * 其他未知非回复直系子节点（含未来原生区块或第三方脚本插入节点）用 :where() 降权兜底排在回复树之后，
+       * 不覆盖其样式且不使用 !important，避免过度侵入。
+       */
+      :host([data-bewly-comment-reply-tree]) #expander-contents > :where(:not(bili-comment-reply-renderer, bili-comment-renderer, .bewly-comment-missing-parent, #fold, #spinner, #expander-footer, #${COMMENT_REPLY_TREE_GUIDES_ID})) {
+        order: 2147483644;
+      }
+
+      :host([data-bewly-comment-reply-tree]) #expander-contents > #fold {
+        order: 2147483645;
+      }
+
+      :host([data-bewly-comment-reply-tree]) #expander-contents > #spinner {
+        order: 2147483646;
       }
 
       :host([data-bewly-comment-reply-tree]) #expander-contents > #expander-footer {

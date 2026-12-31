@@ -191,6 +191,18 @@ export function getCommentReplyPaginationIdentity(renderer: any): string {
   return [oid ?? '', type ?? '', root ?? ''].join('|')
 }
 
+export function getCommentReplyUserScope(renderer: any): string {
+  const user = renderer?.user
+  if (!user)
+    return 'guest'
+  const mid = toIdString(user.mid ?? user.uid ?? user.id)
+  return mid ? `u:${mid}` : 'auth'
+}
+
+export function getCommentReplyDataScope(renderer: any): string {
+  return `${getCommentReplyPaginationIdentity(renderer)}|${getCommentReplyUserScope(renderer)}`
+}
+
 export function getCommentReplyInvisibleIds(renderer: any): Set<string> {
   if (!renderer.invisibleID || typeof renderer.invisibleID !== 'object')
     return new Set()
